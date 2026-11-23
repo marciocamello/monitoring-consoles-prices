@@ -1,0 +1,27 @@
+{
+  "name": "ps5-stock-monitor-pt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^24.0.0 || ^26.13.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node scripts/watch.mjs",
+    "dev": "node scripts/watch.mjs",
+    "check": "node dist/src/main.js --once",
+    "stop": "node dist/src/main.js --stop",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "test:toast": "node dist/src/main.js --test-toast"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "leaflet": "1.9.4",
+    "playwright": "^1.65.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3"
+  }
+}

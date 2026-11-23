@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitor de Consolas Portugal</title>
+  <link rel="stylesheet" href="/vendor/leaflet.css">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/vendor/leaflet.js"></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell mast-content">
+      <div><p class="eyebrow">Portugal · PlayStation e Xbox</p><h1>Monitor de Consolas</h1></div>
+      <div class="mast-actions">
+        <span id="monitor-state" role="status">A ligar</span>
+        <button id="open-filters" type="button" aria-haspopup="dialog" disabled>Filtros</button>
+        <button id="open-settings" type="button" aria-haspopup="dialog" disabled>Definições</button>
+        <button id="check-all" class="primary" disabled>Verificar agora</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <p id="message" aria-live="polite"></p>
+    <nav class="view-nav" aria-label="Canais de venda"><a href="#online">Compra online</a><a href="#physical">Stock em loja física</a></nav>
+    <section id="online" aria-labelledby="offers-title">
+      <div class="section-heading"><h2 id="offers-title">Melhores preços online</h2><span id="updated"></span></div>
+      <div id="offers" class="cards"></div>
+    </section>
+    <section id="physical" aria-labelledby="physical-title">
+      <div class="section-heading"><h2 id="physical-title">Stock em loja física</h2><button id="open-stock-map" disabled>Abrir mapa de stock</button></div>
+      <div id="physical-results"></div>
+    </section>
+    <section aria-labelledby="stores-title">
+      <div class="section-heading"><h2 id="stores-title">Lojas e produtos online</h2><span>Última tentativa por produto</span></div>
+      <div id="stores" class="stores"></div>
+    </section>
+    <section class="panel" aria-labelledby="alerts-title">
+      <h2 id="alerts-title">Histórico de alertas</h2><div id="alerts"></div>
+    </section>
+  </main>
+  <dialog id="configuration" aria-labelledby="configuration-title">
+    <div class="section-heading">
+      <h2 id="configuration-title">Filtros</h2>
+      <div class="configuration-actions">
+        <button id="save-settings" type="submit" form="settings-form" class="primary" hidden>Guardar</button>
+        <form method="dialog"><button autofocus>Fechar</button></form>
+      </div>
+    </div>
+    <p id="configuration-message" role="status" hidden></p>
+    <div id="filter-panel">
+      <fieldset id="model-filter" class="model-filter" hidden>
+        <legend>Filtrar por modelo</legend>
+        <div id="model-options"></div>
+        <button id="reset-models" type="button" disabled>Mostrar todos</button>
+      </fieldset>
+      <div class="map-toolbar">
+        <label for="market-filter">Mercado</label>
+        <select id="market-filter">
+          <option value="">Todos os mercados</option>
+          <option value="PT">Portugal</option>
+          <option value="EU">União Europeia</option>
+          <option value="US">Estados Unidos</option>
+        </select>
+        <span class="muted">Ofertas internacionais com entrega confirmada para Portugal</span>
+      </div>
+      <div class="map-toolbar">
+        <button id="use-location" type="button" disabled>Usar a minha localização</button>
+        <label for="stock-radius">Distância</label>
+        <select id="stock-radius" disabled>
+          <option value="">Qualquer distância</option>
+          <option value="10">Até 10 km</option>
+          <option value="25">Até 25 km</option>
+          <option value="50">Até 50 km</option>
+          <option value="100">Até 100 km</option>
+        </select>
+        <button id="clear-location" type="button" hidden>Limpar localização</button>
+        <span id="location-status" class="muted" role="status"></span>
+      </div>
+      <div class="map-toolbar">
+        <label for="stock-map-product">Produto no mapa</label>
+        <select id="stock-map-product"><option value="">Todos os produtos</option></select>
+      </div>
+    </div>
+    <form id="settings-form" hidden>
+      <p class="muted">As alterações em edição ficam neste browser. Usa Guardar para as aplicar ao monitor.</p>
+      <h3>Notificações e limites de preço</h3>
+      <div id="preferences"></div>
+      <h3>Lojas e intervalos</h3>
+      <div id="store-settings"></div>
+    </form>
+  </dialog>
+  <dialog id="stock-map-dialog" aria-labelledby="stock-map-title">
+    <div class="section-heading"><h2 id="stock-map-title">Mapa de stock físico</h2><form method="dialog"><button aria-label="Fechar mapa">Fechar</button></form></div>
+    <div class="map-toolbar">
+      <span id="stock-map-count" role="status"></span>
+      <span class="muted">Ctrl + roda do rato para fazer zoom</span>
+    </div>
+    <div id="stock-map" aria-label="Mapa de lojas com stock físico"></div>
+    <p id="stock-map-warning" role="status" hidden></p>
+    <ul class="map-legend" aria-label="Legenda">
+      <li class="AVAILABLE">Disponível</li>
+      <li class="LOW">Últimas unidades</li>
+      <li class="DISPLAY">Exposição</li>
+    </ul>
+  </dialog>
+  <dialog id="history">
+    <div class="section-heading"><h2 id="history-title">Histórico de preços</h2><form method="dialog"><button aria-label="Fechar histórico">Fechar</button></form></div>
+    <p id="history-message" role="status"></p>
+    <canvas id="chart" width="720" height="180" aria-label="Evolução do preço confirmado" role="img"></canvas>
+    <div class="table-scroll"><table><thead><tr><th>Data</th><th>Preço online</th><th>Estado online</th><th>Stock físico</th><th>Evidências</th></tr></thead><tbody id="history-rows"></tbody></table></div>
+    <button id="history-more" hidden>Carregar mais</button>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,384 @@
+import { load, type CheerioAPI } from "cheerio";
+import { isAmazon, sameProductUrl, type Product, type Store } from "./catalog.js";
+import { failure, fold, interpret, variant, type Result, type Snapshot } from "./extract.js";
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import { config, errorText } from "./config.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { wortenOffer } from "./worten.js";
+import { amazonSnapshot } from "./amazon.js";
+import { networkCode, retryAfterAt, temporaryHttpFailure, temporaryNetworkFailure } from "./access.js";
+import { radioCatalogEvidence, radioCatalogLinks, radioCatalogUrl } from "./radio.js";
+
+interface Selectors {
+  scope: string;
+  button: string;
+  current?: string;
+  previous?: string;
+  seller?: string;
+  unavailable?: string;
+  delivery?: string;
+}
+const profiles: Record<string, Selectors> = {
+  techinn: { scope: "#form_detalle", button: "#js-button_compra", current: "#js-precio",
+    unavailable: "#info_stock_detalle", delivery: "#f_envio" },
+  fnac: { scope: "[itemtype$='/Product'], .f-productBuyBox, .f-product__buyBox",
+    button: "button[data-automation-id='add-to-cart'], button[itemprop='potentialAction']",
+    current: "[itemprop='price']", seller: "[itemprop='seller'] [itemprop='name']" },
+  worten: { scope: ".product-heading__buy-boxes .buy-box", button: ".add-to-cart--buy-box button",
+    current: ".product-price-info .price__numbers", previous: ".product-price-info .price__scratched-numbers",
+    seller: ".product-price-info__seller__name" },
+  eci: { scope: "section.product_detail-aside", button: "#add_to_cart_main_button",
+    current: "[data-testid='pdp-price'] [itemprop='price'], .product_detail-aside--price .price__current",
+    delivery: ".product-fulfillment__list .delivery-item" },
+  radio: { scope: "[itemtype$='/Product'], .product-detail, .product-detail-content, #product-detail",
+    button: "[itemprop='potentialAction'] button, button.add-to-cart, button[data-action='add-to-cart'], button[id*='addCart']",
+    current: "[itemprop='price']", previous: "del[itemprop='price']",
+    delivery: "[itemprop='shippingDetails'], .delivery-estimate" },
+  pcc: { scope: "#product-main, #product-main-info, [data-testid='product-main-info'], [itemtype$='/Product']",
+    button: "#add-cart, [data-testid='add-to-cart'], [data-testid='add-to-cart-button']",
+    current: "#pdp-price-current-integer, [itemprop='price'], [data-testid='current-price']",
+    seller: "[data-testid='seller-name'], [itemprop='seller'] [itemprop='name']",
+    unavailable: "[data-testid='product-availability']" },
+  continente: { scope: ".product-name-details", button: "button.js-add-to-cart-button",
+    current: ".price .sales .value, .pwc-tile--price-primary", previous: ".price .strike-through .value" },
+  sony: { scope: "section[data-testid]", button: "[data-qa='mfeCtaMain'] button, [data-qa='mfeCtaMain#cta'] [role='button']",
+    unavailable: "[data-qa='mfeCtaMain#offer0#finalPrice']", current: "[data-qa='mfeCtaMain#offer0#finalPrice']" },
+};
+const unavailable = /^(?:temporariamente indisponivel|indisponivel|nao disponivel(?: para compra)?|atualmente indisponivel|esgotad[oa]|sem stock|avisa?-me quando estiver disponivel)[.!]?$/;
+const basket = /^(?:adicionar (?:ao carrinho|ao cesto|a cesta)|juntar ao carrinho|comprar(?: agora)?|adicionar)$/;
+const hide = "[hidden], [style*='display:none'], [style*='display: none'], [data-monitor-hidden], .-novisibility";
+const recommendations = "[data-testid*='recommend'], [class*='recommend'], [class*='similar-products'], [class*='related-products']";
+const clean = (value: string) => value.replace(/\s+/g, " ").trim();
+
+function readSnapshot($: CheerioAPI, store: Store): Snapshot {
+  const profile = profiles[store.id];
+  const heading = $("h1").filter((_, element) => !$(element).closest(recommendations + ", " + hide).length).first();
+  let scope = profile ? heading.closest(profile.scope) : $();
+  if (store.id === "worten") {
+    const box = heading.closest(".product-heading__main-container").parent().find(profile?.scope ?? "").first();
+    scope = box;
+  }
+  if (profile && !scope.length && store.id === "pcc" && heading.length) {
+    const primary = $("#product-main, #product-main-info, [data-testid='product-main-info']");
+    if (primary.length === 1) scope = primary;
+  }
+  if (store.id === "techinn" && heading.is("#js-titulo_nombre_producto")) scope = $("#form_detalle").first();
+  const find = (selector: string | undefined) => selector && scope.length ? scope.find(selector)
+    .filter((_, element) => !$(element).closest(recommendations + ", " + hide).length) : $();
+  const text = (selector: string | undefined) => {
+    const element = find(selector).first();
+    return clean(element.attr("content") ?? element.text()) || null;
+  };
+  let soldOut = unavailable.test(fold(text(profile?.unavailable) ?? ""));
+  let purchase: Snapshot["purchase"] = null;
+  for (const entry of find(profile?.button).toArray()) {
+    const element = $(entry);
+    const label = fold(clean(element.text() || element.attr("aria-label") || ""));
+    const disabled = element.is("[disabled], [aria-disabled='true'], .disabled");
+    if (unavailable.test(label)) soldOut = true;
+    if (basket.test(label)) {
+      if (!disabled) purchase = "enabled";
+      else if (purchase === null && soldOut) purchase = "disabled";
+    }
+  }
+  const deliveryText = fold(text(profile?.delivery) ?? "");
+  let delivery = /(?:apenas|so) (?:em loja|levantamento)|sem entrega/.test(deliveryText) ? false
+    : /\b(?:entrega|envio)\b/.test(deliveryText) ? true : null;
+  if (store.id === "techinn") {
+    const flag = $("#js-bandera_pais");
+    const destination = clean(flag.attr("title") ?? flag.find("img").first().attr("alt") ?? flag.text());
+    const countrySelected = /^(?:portugal|pt)$/i.test(destination);
+    const confirmedQuote = /\b(?:entrega|envio)\b/.test(deliveryText) &&
+      /\b(?:\d{1,2}\s+(?:dias?|de)\b|estimad[oa]s?\b.*\d)|€/.test(deliveryText);
+    delivery = countrySelected && confirmedQuote ? true : null;
+  }
+  const marketSeller = store.id === "worten" ? /^(?:Vendido e enviado por|Vendido por)\s*:\s*(.+)$/i
+    .exec(text(".product-price-info__seller") ?? "")?.[1] :
+    store.id === "techinn" && scope.length ? clean($("#js-capa_nombre_seller").first().text()) || undefined : undefined;
+  return {
+    title: $("title").first().text(), heading: clean(heading.text()) || null,
+    canonical: $("link[rel='canonical']").first().attr("href") ?? null,
+    jsonLd: $("script[type='application/ld+json']").map((_, element) => $(element).text()).get(),
+    purchase, soldOut, seller: text(profile?.seller) ?? marketSeller ?? null, current: text(profile?.current), previous: text(profile?.previous),
+    delivery, scope: scope.length ? profile?.scope ?? null : null,
+  };
+}
+
+function accessChallenge($: CheerioAPI): boolean {
+  return /^(?:just a moment|access denied|attention required|request blocked|robot check|captcha)\b/i.test($("title,h1").first().text().trim())
+    || Boolean($("#challenge-form, #cf-challenge-running, iframe[src*='captcha'], #px-captcha, form[action*='validateCaptcha']").length);
+}
+
+function withRetryAfter(result: Result, header?: string | null): Result {
+  const retryAt = retryAfterAt(header);
+  if (retryAt) {
+    result.retryAt = retryAt;
+    result.evidence.push("Retry-After: " + new Date(retryAt).toISOString());
+  }
+  return result;
+}
+
+export function fromHtml(store: Store, product: Product, html: string, status: number): Result {
+  const $ = load(html);
+  const response = "HTTP " + status;
+  if ([401, 403, 429].includes(status) || accessChallenge($)) return failure("BLOCKED", response, "Access denied, challenged or rate limited");
+  if (status === 404 || (status === 410 && store.id !== "eci")) return failure("LISTING_UNAVAILABLE", response, "Product listing is unavailable");
+  if (status !== 200 && !(status === 410 && store.id === "eci")) return failure("ERROR", response, "Unexpected product response");
+  const snapshot = isAmazon(store) ? amazonSnapshot($, store) : readSnapshot($, store);
+  if (store.id === "worten") snapshot.storeOffer = wortenOffer($("#__NUXT_DATA__[type='application/json']").text(), product.url);
+  // El Corte Inglés returns 410 for some still-rendered PDPs. Require the explicit primary sold-out action.
+  if (status === 410 && !snapshot.soldOut) return failure("LISTING_UNAVAILABLE", response, "Retired product without confirmed offer state");
+  if (status === 410) snapshot.current = null;
+  const result = interpret(store, product, snapshot);
+  if (isAmazon(store) && result.status === "IN_STOCK" && snapshot.purchase !== "enabled") {
+    result.status = "UNKNOWN";
+    result.evidence.push("Amazon direct new offer purchase button unconfirmed");
+  }
+  const identity = snapshot.heading ? variant(snapshot.heading, product) : null;
+  const matches = identity?.model === product.model && identity.storage === product.storage &&
+    (!snapshot.canonical || sameProductUrl(snapshot.canonical, product.url));
+  if (matches && store.id === "worten" && fold(result.seller ?? "") === "worten" &&
+      snapshot.storeOffer?.offerId && fold(snapshot.storeOffer.seller) === "worten") {
+    result.pickupKey = snapshot.storeOffer.offerId;
+  }
+  if (matches && store.id === "fnac") result.pickupKey = /\/a(\d+)$/.exec(new URL(product.url).pathname)?.[1];
+  result.evidence.unshift(response);
+  return result;
+}
+
+const dependencies: Record<string, string[]> = {
+  techinn: ["cache.tradeinn.com"],
+  worten: ["api.worten.pt", "static.worten.pt", "assets.worten.pt"],
+  eci: ["www.elcorteingles.pt"],
+  radio: ["lojae-s3-prd-files.radiopopular.pt"],
+  pcc: ["cdn.pccomponentes.com", "api.pccomponentes.com"],
+  continente: [],
+  sony: ["web.np.playstation.com", "static.playstation.com", "gmedia.playstation.com", "direct.playstation.com"],
+};
+
+async function htmlResponse(response: Response): Promise<string> {
+  if (!response.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+    await response.body?.cancel();
+    throw new Error("Expected text/html");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Empty response");
+  const decoder = new TextDecoder();
+  let html = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return html + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > 8 * 1024 * 1024) throw new Error("Product response exceeds size limit");
+      html += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+export interface ShopReader {
+  check(store: Store, product: Product, signal: AbortSignal): Promise<Result>;
+}
+
+export class RetailReader implements ShopReader {
+  private browser: Promise<Browser> | undefined;
+  private readonly contexts = new Set<BrowserContext>();
+  private closing = false;
+  private browserRetryAt = 0;
+  private radioCatalog?: {
+    at: number;
+    response: Promise<{ evidence: string[]; links: ReturnType<typeof radioCatalogLinks>; restriction?: Result }>;
+  };
+
+  private async missingListing(store: Store, product: Product, signal: AbortSignal, ...evidence: string[]): Promise<Result> {
+    if (store.id !== "radio") return failure("LISTING_UNAVAILABLE", ...evidence);
+    if (!this.radioCatalog || Date.now() - this.radioCatalog.at >= 300000) {
+      const scan = async () => {
+        try {
+          const response = await fetch(radioCatalogUrl, {
+            redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+            headers: { accept: "text/html", "accept-language": "pt-PT,pt;q=0.9" },
+          });
+          const source = "Catálogo oficial Rádio Popular · HTTP " + response.status;
+          if (!response.ok) {
+            await response.body?.cancel();
+            const restriction = [401, 403, 429].includes(response.status) || response.headers.has("retry-after") ?
+              withRetryAfter(failure("BLOCKED", source, "Acesso ao catálogo limitado"), response.headers.get("retry-after")) : undefined;
+            return { evidence: [source], links: [], restriction };
+          }
+          const html = await htmlResponse(response);
+          if (accessChallenge(load(html))) return { evidence: [source], links: [],
+            restriction: withRetryAfter(failure("BLOCKED", source, "Acesso ao catálogo limitado"), response.headers.get("retry-after")) };
+          return { evidence: [source], links: radioCatalogLinks(html) };
+        } catch (error) {
+          return { evidence: ["Catálogo oficial Rádio Popular · consulta incompleta: " + errorText(error)], links: [] };
+        }
+      };
+      this.radioCatalog = { at: Date.now(), response: scan() };
+    }
+    const lookup = await this.radioCatalog.response;
+    if (lookup.restriction) {
+      const result = lookup.restriction;
+      return { ...result, evidence: [...evidence, ...result.evidence] };
+    }
+    return failure("LISTING_UNAVAILABLE", ...evidence, ...lookup.evidence,
+      ...(lookup.links.length ? radioCatalogEvidence(lookup.links, product) : []));
+  }
+
+  private async launch(): Promise<Browser> {
+    if (this.closing) throw new Error("Browser is shutting down");
+    if (Date.now() < this.browserRetryAt) throw new Error("Chromium startup temporarily paused after a local error");
+    this.browser ??= chromium.launch({
+      headless: true, channel: config.channel, timeout: 10000, handleSIGINT: false, handleSIGTERM: false,
+    }).then(browser => {
+      browser.once("disconnected", () => { this.browser = undefined; });
+      return browser;
+    }).catch(error => {
+      this.browser = undefined;
+      this.browserRetryAt = Date.now() + 60000;
+      throw error;
+    });
+    return this.browser;
+  }
+
+  async check(store: Store, product: Product, signal: AbortSignal): Promise<Result> {
+    const url = new URL(product.url);
+    if (url.protocol !== "https:" || url.hostname !== store.host || url.port || url.username || url.password ||
+        !store.products.some(item => item.url === product.url)) return failure("ERROR", "Invalid catalog URL");
+    try {
+      const request = (target: URL) => fetch(target, {
+        redirect: "manual", signal, headers: { accept: "text/html", "accept-language": "pt-PT,pt;q=0.9" },
+      });
+      let response = await request(url);
+      let currentUrl = url;
+      for (let redirects = 0; response.status >= 300 && response.status < 400; redirects++) {
+        const status = response.status;
+        const location = response.headers.get("location");
+        await response.body?.cancel();
+        const target = location ? new URL(location, currentUrl) : undefined;
+        if (!target || !sameProductUrl(target.href, product.url)) {
+          if (target && target.origin === url.origin && !target.username && !target.password &&
+              (target.pathname === "/" || target.pathname.startsWith("/categoria/") || /^\/techinn\/pt\/?$/.test(target.pathname))) {
+            return this.missingListing(store, product, signal, "HTTP " + status, "Product listing redirects to " + target.origin + target.pathname);
+          }
+          return failure("ERROR", "HTTP " + status, "Product redirected to " + (target ? target.origin + target.pathname : "(missing Location)"));
+        }
+        if (redirects >= 2) return failure("ERROR", "HTTP " + status, "Product redirected too many times");
+        currentUrl = target;
+        response = await request(currentUrl);
+      }
+      const status = response.status;
+      if ([401, 403, 429].includes(status)) {
+        await response.body?.cancel();
+        return withRetryAfter(failure("BLOCKED", "HTTP " + status, "Access denied or rate limited"), response.headers.get("retry-after"));
+      }
+      if (status === 404 || (status === 410 && store.id !== "eci")) {
+        await response.body?.cancel();
+        return this.missingListing(store, product, signal, "HTTP " + status, "Product listing is unavailable");
+      }
+      if (status !== 200 && status !== 410) {
+        await response.body?.cancel();
+        const rejected = failure("ERROR", "HTTP " + status);
+        rejected.retryable = temporaryHttpFailure(status);
+        return withRetryAfter(rejected, response.headers.get("retry-after"));
+      }
+      const result = fromHtml(store, product, await htmlResponse(response), status);
+      if (result.status === "BLOCKED") withRetryAfter(result, response.headers.get("retry-after"));
+      result.evidence.unshift("Server-rendered HTML");
+      if (isAmazon(store) || result.evidence.some(line => line.startsWith("Primary seller excluded:"))) return result;
+      if (result.status === "UNKNOWN" && (store.id === "worten" || store.id === "sony" || store.id === "pcc" ||
+          store.id === "radio" || (status === 200 && result.cents === null))) {
+        const rendered = await this.render(store, product, signal, currentUrl.href)
+          .catch(error => failure("ERROR", signal.aborted ? "Rendered check timed out or was cancelled" : errorText(error)));
+        if (rendered.status === "ERROR" && !rendered.retryAt) {
+          result.evidence.push(...rendered.evidence.map(line => "Rendered check incomplete: " + line));
+          return result;
+        }
+        rendered.evidence.unshift(...result.evidence.map(value => "Initial: " + value));
+        // Keep an identity- and seller-verified price even if the dynamic check was blocked.
+        if (rendered.status === "BLOCKED" || rendered.status === "ERROR") {
+          rendered.cents = result.cents;
+          rendered.previousCents = result.previousCents;
+          rendered.title = result.title;
+          rendered.seller = result.seller;
+        }
+        if (!rendered.pickupKey && rendered.title && result.title === rendered.title && rendered.seller === result.seller) {
+          rendered.pickupKey = result.pickupKey;
+        }
+        return rendered;
+      }
+      return result;
+    } catch (error) {
+      const code = networkCode(error);
+      const result = failure("ERROR", signal.aborted ? "Check timed out or was cancelled" : errorText(error));
+      if (code) result.evidence.push("Transport: " + code);
+      result.retryable = signal.aborted ? signal.reason?.name === "TimeoutError" : temporaryNetworkFailure(code);
+      return result;
+    }
+  }
+
+  private async render(store: Store, product: Product, signal: AbortSignal, url = product.url): Promise<Result> {
+    const browser = await this.launch();
+    signal.throwIfAborted();
+    const context = await browser.newContext({ locale: "pt-PT", serviceWorkers: "block", acceptDownloads: false });
+    this.contexts.add(context);
+    const abort = () => { void context.close().catch(() => undefined); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      const hosts = new Set([store.host, ...(dependencies[store.id] ?? [])]);
+      await context.routeWebSocket("**/*", socket => socket.close());
+      await context.route("**/*", async route => {
+        const req = route.request();
+        const target = new URL(req.url());
+        const main = req.isNavigationRequest();
+        if (target.protocol !== "https:" || target.port || target.username || target.password ||
+            !hosts.has(target.hostname) || !["GET", "HEAD"].includes(req.method()) ||
+            (main && !sameProductUrl(target.href, product.url)) ||
+            ["image", "media", "font", "manifest"].includes(req.resourceType())) {
+          await route.abort();
+          return;
+        }
+        try {
+          const upstream = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 10000 });
+          try {
+            // Never let the browser follow an unreviewed redirect, including redirects of subresources.
+            if (upstream.status() >= 300 && upstream.status() < 400) {
+              await route.fulfill({ status: 502, headers: { "content-type": "text/html" },
+                body: "<title>Redirect blocked</title>" });
+            } else await route.fulfill({ response: upstream });
+          } finally { await upstream.dispose(); }
+        } catch { await route.abort().catch(() => undefined); }
+      });
+      const page = await context.newPage();
+      const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 14000 });
+      if (!response || !sameProductUrl(page.url(), product.url)) return failure("ERROR", "Unexpected browser navigation");
+      if (response.ok()) {
+        await delay(1250, undefined, { signal });
+        await page.evaluate(() => {
+          for (const node of document.querySelectorAll("button, [role='button'], h1")) {
+            if (!node.getClientRects().length || getComputedStyle(node).visibility === "hidden") node.setAttribute("data-monitor-hidden", "");
+          }
+        });
+      }
+      const result = fromHtml(store, product, await page.content(), response.status());
+      if (result.status === "BLOCKED" || response.status() === 503) withRetryAfter(result, await response.headerValue("retry-after"));
+      result.evidence.unshift("Playwright rendered HTML");
+      return result;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      this.contexts.delete(context);
+      await context.close().catch(() => undefined);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    await Promise.allSettled([...this.contexts].map(context => context.close()));
+    const browser = await this.browser?.catch(() => undefined);
+    await browser?.close();
+  }
+}

@@ -1,0 +1,113 @@
+# Console Stock Monitor Portugal
+
+A local Windows monitor for PlayStation 5 and Xbox consoles sold directly by retailers in Portugal and selected stores in the EU and US. The dashboard tracks online offers and shows branch-level stock for Worten and Fnac. SQLite stores the history locally.
+
+The catalog covers PS5 Slim Digital (825 GB or 1 TB), PS5 Slim with disc drive (1 TB), PS5 Pro (2 TB), Xbox Series S (512 GB or 1 TB), and Xbox Series X (1 TB with disc drive or Digital Edition), according to the verified product pages available at each retailer.
+
+Use **Mercado** in the dashboard to view Portugal, the EU, or the US. The international catalog includes Amazon Spain, Germany, France and the US, plus Techinn in Spain. The monitor requires offer-specific evidence of delivery to Portugal and verifies the direct seller. Unconfirmed destinations, seller mismatches and access blocks appear in the retailer table without qualifying for the best-price cards or alerts. AmazonGlobal country coverage alone does not establish delivery for an individual console. [AmazonGlobal destination list](https://digprjsurvey.amazon.com/csad/help/node/GCBBSZMUXA6U2P8R)
+
+## Installation and operation
+
+Use Windows 10 or 11 and [Node.js 26 LTS or 24 LTS](https://nodejs.org/en/download). From this folder in PowerShell, run the following commands.
+
+```powershell
+.\scripts\install.ps1
+npm start
+```
+
+Open [the local dashboard](http://127.0.0.1:4177). A new database queues all enabled shops immediately. The tool uses its own Playwright Chromium headless shell and continues after the dashboard closes. The computer must be awake. [Playwright browser documentation](https://playwright.dev/docs/browsers)
+
+| Command | Purpose |
+| --- | --- |
+| `npm start` or `npm run dev` | Run continuously with automatic reload |
+| `npm run check` | Check all enabled shops once and exit. Stop a running instance first |
+| `npm run stop` | Stop gracefully from another terminal. Ctrl+C also works in the foreground |
+| `npm run test:toast` | Submit a Windows test toast with an official product link |
+| `npm test` | Build and run automated tests |
+| `npm run build` | Compile TypeScript |
+
+## Configuration
+
+The dashboard persists each shop's enabled state, its scan interval, alert preferences and price limits. The default interval is 60 minutes and the supported range is 10 to 1,440 minutes. Use **Verificar agora** to queue all enabled shops or **Verificar loja** to queue one shop. Requests for work already running or queued are coalesced.
+
+Leave `npm start` or `npm run dev` open while editing. Changes to HTML, JavaScript and CSS in `public/` refresh an open dashboard automatically. Changes to `src/`, `.env` or `tsconfig.json` trigger a build and a graceful monitor restart. The running monitor stays on the last successful build while TypeScript errors are being fixed. Both commands use the configured SQLite database and port. Use `npm run stop` or Ctrl+C to stop the monitor and its watcher.
+
+Online price limits apply to all storage variants of the chosen model. Restock alerts require a previous confirmed out-of-stock observation. Price-drop alerts compare with the last confirmed online price. The price-limit alert requires confirmed online stock when the offer first qualifies or crosses the threshold. A changing in-stock observation needs a second independent check. Simultaneous reasons are combined in one alert per channel.
+
+Each currency has its own best-price result. US storefront prices use USD, with first-availability, restock and price-drop alerts for confirmed delivery to Portugal. EUR price limits apply to EUR item prices. Shipping, VAT and applicable import fees are part of the retailer's final checkout quote. [Amazon customs, duties and taxes](https://digprjsurvey.amazon.com/csad/help/node/G26L6NHEDGERVR8W)
+
+The **Stock em loja física** section lists each reported branch with available stock, low stock or a display unit. It obtains data from the retailers' public product pickup selectors. Worten's lookup covers mainland Portugal, Madeira, and the Azores. Fnac's lookup uses the Fnac-owned offer. A restock alert requires an explicit transition from unavailable to available or low stock at the same branch in complete scans. Display units and incomplete or blocked scans do not trigger physical alerts. Physical availability and online prices are independent, so physical-only alerts omit price.
+
+An access restriction pauses the retailer for at least one hour. Repeated restrictions increase the interval to 24 hours, and a longer retailer-provided `Retry-After` takes precedence. The pause survives restarts and applies to scheduled and manual checks. A completed normal scan resets the backoff. The dashboard shows the pause deadline and the time of the most recent confirmed result.
+
+A scan gets at most one extra request per retailer for a transient network or upstream error. Amazon's regional storefronts run sequentially. If Chromium fails to launch, a short local pause prevents repeated launches. A failed browser check keeps the original HTTP observation and records the diagnostic in its evidence.
+
+**Ficha indisponível** identifies a removed product page or a link that sends visitors back to a storefront or category. For Rádio Popular, the monitor checks the public category's product cards when the original page is unavailable. Category links are diagnostic evidence because a separate product page must confirm the offer and availability. Use **Consultar catálogo oficial** in the store card to inspect the listings directly.
+
+**Abrir mapa de stock** shows the mapped branches and lets you filter by console. Each branch card shows the retailer's address when provided. **Ver no mapa** zooms to that branch and opens its stock details. Branches with no reported coordinates offer an OpenStreetMap search link. The map loads its background only when opened. The stock data and branch addresses come from the retailer. [OpenStreetMap](https://www.openstreetmap.org/copyright)
+
+To override the defaults, copy `.env.example` to `.env` and restart the monitor.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PS5_PORT` | `4177` | IPv4 loopback port |
+| `PS5_DATA_DIR` | `data` | Folder containing the SQLite database |
+| `PS5_CONCURRENCY` | `2` | Concurrent shops, from 1 to 3 |
+| `PS5_TIMEOUT_MS` | `25000` | Deadline for an individual product attempt |
+| `PS5_STORE_TIMEOUT_MS` | `120000` | Time budget for a shop scan |
+| `PS5_WORTEN_STORE_TIMEOUT_MS` | Inherited | Shop override. Use the uppercase shop ID and replace hyphens with underscores, as in `PS5_AMAZON_ES_STORE_TIMEOUT_MS` |
+| `PS5_BROWSER_CHANNEL` | Bundled Chromium | Optional Playwright channel, such as `msedge` |
+| `PLAYWRIGHT_BROWSERS_PATH` | `.browser` | Directory containing Playwright browser binaries |
+| `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` | Unset | Optional bot credentials and numeric chat ID |
+
+For Telegram, supply both values and start a conversation with the bot or grant it permission to post in the selected chat. The bot receives the alert details and official product link. The token stays in the local environment. [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage)
+
+## Start automatically on Windows login
+
+Register the optional task from your regular Windows account. It uses the interactive login token and limited privileges so Windows toasts can reach your session. Stop any foreground instance before starting the task.
+
+```powershell
+.\scripts\autostart.ps1 Install
+.\scripts\autostart.ps1 Run
+.\scripts\autostart.ps1 Status
+.\scripts\autostart.ps1 Stop
+.\scripts\autostart.ps1 Remove
+```
+
+Use `Run` to start immediately. Use `Stop` to stop gracefully and `Remove` to unregister a stopped task. Later logins start it automatically while it remains registered. It runs hidden, retries process failures and writes to `data/monitor.ndjson`. The previous run is kept in `data/monitor.ndjson.1`. Register the task again after moving the folder or switching the Node executable.
+
+## Availability and storage
+
+- The catalog binds each official product URL to a model and capacity. Parsers use the canonical path and primary heading, offer-specific Schema.org data, and the retailer's purchase area. They exclude third-party offers, preorders, backorders, bundles and used or refurbished consoles.
+- HTTP HTML is read first. Playwright renders pages when an offer needs dynamic verification. The Worten adapter also resolves the store's serialized buy-box SKU, selected offer, seller, price and stock. Prices are saved as whole euro cents with former prices recorded separately when published.
+- `IN_STOCK` requires an eligible seller, a EUR price and evidence of online ordering or Portuguese delivery. `OUT_OF_STOCK` requires a primary-offer signal. Conflicting or incomplete evidence gives `UNKNOWN`. Access challenges, denials and rate limits give `BLOCKED` and end further requests to that shop for the scan. Misrouted pages, timeouts and unexpected failures give `ERROR`. Delivery for a specific address can depend on its postcode.
+- SQLite retains product identity, settings, observation and change history, and alert deliveries. The dashboard shows the last attempt and keeps the last confirmed result visible after an inconclusive check. It uses current in-stock observations for the best-price cards.
+- Observations and their notification outbox entries commit together. A crash during delivery leaves an uncertain result in alert history to avoid a duplicate send. Stop the monitor before backing up `data/monitor.sqlite`. [Node SQLite documentation](https://nodejs.org/api/sqlite.html)
+- The API binds to loopback and requires the exact origin and a per-process token for mutations. The browser restricts navigation and resource requests to approved HTTPS hosts with read-only methods. The monitor never signs in to shops, adds products to a cart, places orders or submits personal details.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Dashboard cannot connect | Use `127.0.0.1` with the configured port and keep the process running. Check its terminal or task log |
+| Port already in use | Stop the existing monitor with `npm run stop` or set an unused port in `.env` |
+| Chromium executable missing | Run `.\scripts\install.ps1` again and check for an incorrect `PLAYWRIGHT_BROWSERS_PATH` override |
+| `BLOCKED` | Check the HTTP evidence. Leave the shop at its normal interval or disable it if restrictions persist |
+| `UNKNOWN` | Open the evidence and the official page. Conflicting purchase controls and offer data suppress stock alerts |
+| Product redirects | Confirm the official replacement, model and capacity. Update `src/catalog.ts`, rebuild and restart |
+| Test toast is absent | Run `npm run test:toast` in your signed-in Windows session. Check the notification settings for Windows PowerShell and Do Not Disturb. The toast opens its official HTTPS link using Windows protocol activation |
+| PowerShell blocks scripts | Run trusted local scripts under your organization's execution policy. `Unblock-File` can clear the remote file marker on files you trust |
+| Telegram delivery fails | Check the bot token, numeric chat ID and bot permissions. Delivery errors appear in the dashboard |
+
+## Project layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/catalog.ts` | Storefronts and product URL identity |
+| `src/retail.ts`, `src/extract.ts`, `src/worten.ts` | HTTP, Playwright, retailer scopes and offer decisions |
+| `src/monitor.ts` | Scheduling, confirmation, rate controls and retries |
+| `src/physical.ts` | Worten and Fnac branch lookup and availability parsing |
+| `src/db.ts`, `src/notify.ts` | SQLite, online and physical history, and Windows and Telegram delivery |
+| `src/main.ts`, `src/api.ts`, `public/` | Lifecycle, loopback API and dashboard |
+| `scripts/`, `test/` | Windows tooling and automated tests |
+| `VALIDATION.md` | Live results and remaining coverage gaps |
