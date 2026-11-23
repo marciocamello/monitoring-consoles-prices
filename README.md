@@ -1,5 +1,7 @@
 # Console Stock Monitor Portugal
 
+Development guidance lives in [AGENTS.md](AGENTS.md). The [project memory](.ai/MEMORY.md), [SDD workflow](.ai/WORKFLOW.md), [Black Friday runbook](.ai/BLACK-FRIDAY.md) and [product-monitor specification](.ai/specs/001-monitor-produtos-ia.md) record the current system and planned work.
+
 A Windows monitor for PlayStation 5 and Xbox consoles sold directly by retailers in Portugal and selected stores in the EU and US. Bun runs the monitor, SQLite keeps its history, and the React dashboard receives updates over WebSocket. The dashboard tracks online offers and shows branch-level stock for Worten and Fnac.
 
 The catalog covers PS5 Slim Digital (825 GB or 1 TB), PS5 Slim with disc drive (1 TB), PS5 Pro (2 TB), Xbox Series S (512 GB or 1 TB), and Xbox Series X (1 TB with disc drive or Digital Edition), according to the verified product pages available at each retailer.
