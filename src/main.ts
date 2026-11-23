@@ -1,4 +1,3 @@
-import { once } from "node:events";
 import { join } from "node:path";
 import { config, errorText, log, prepareData, root, telegramConfig } from "./config.js";
 import { Repository } from "./db.js";
@@ -41,21 +40,19 @@ async function main(): Promise<void> {
   const notify = new Notifications(db, telegram);
   const monitor = new Monitor(db, reader, () => notify.channels(), () => notify.flush(), config.concurrency, config.timeout,
     undefined, id => storeTimeouts.get(id) ?? 120000);
-  const server = serverFor(db, monitor, notify, () => { void shutdown().catch(fatal); });
+  let server: ReturnType<typeof serverFor>;
   let shuttingDown: Promise<void> | undefined;
-  let listening = false;
-  let stopRequested = false;
-  const requestShutdown = () => {
-    stopRequested = true;
-    if (listening) void shutdown().catch(fatal);
-  };
+  const requestShutdown = () => { void shutdown().catch(fatal); };
   if (process.connected) {
-    process.on("message", message => { if (message === "shutdown") requestShutdown(); });
+    process.on("message", message => {
+      if (message === "shutdown") requestShutdown();
+      if (message === "dashboard") server.publish();
+    });
     process.once("disconnect", requestShutdown);
   }
   function shutdown(): Promise<void> {
     shuttingDown ??= (async () => {
-      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      const closed = server.close();
       await monitor.stop();
       await reader.close();
       await notify.flush();
@@ -67,15 +64,12 @@ async function main(): Promise<void> {
     return shuttingDown;
   }
   try {
-    server.listen(config.port, "127.0.0.1");
-    await once(server, "listening");
+    server = serverFor(db, monitor, notify, requestShutdown);
   } catch (error) {
     db.close();
     if (process.connected) process.disconnect?.();
     throw new Error("Could not bind " + localOrigin + ". Another monitor may already be running. " + errorText(error));
   }
-  listening = true;
-  if (stopRequested) return shutdown();
   for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"] as const) {
     process.on(signal, requestShutdown);
   }

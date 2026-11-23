@@ -65,3 +65,10 @@ El Corte Inglés and PcComponentes produced access restrictions in the monitored
 [Structured source-recovery scan](data/source-recovery-live.ndjson)
 
 The local monitor now limits transient retries to one per retailer scan and visits Amazon storefronts sequentially. A failed Chromium restart is paused locally for one minute. If rendering fails after the retailer has returned HTTP data, the existing result keeps its evidence and adds the render diagnostic. All 23 tests passed, including checks for transient HTTP and transport errors, the per-store retry budget, and the Amazon queue.
+## Bun and WebSocket migration
+
+On 23 November 2026, Bun 1.4.5 passed all 24 monitor tests on Windows. Installation from the frozen Bun lockfile, TypeScript checking and the Tailwind dashboard build also passed.
+
+An isolated Chromium run exercised the React dashboard at 390 pixels, persisted its model selection after reloading, saved a price threshold to SQLite, and kept the check button disabled through a real Rádio Popular scan. The browser received six WebSocket snapshots and issued no state polls. The three Rádio Popular product URLs redirected to the store home page. The monitor reported the listings as unavailable after consulting the official catalogue.
+
+The test server responded through a private IPv4 address. It rejected a POST from a foreign origin and rejected an invalid store interval. Stopping the monitor also stopped the Bun watcher. A separate physical phone was unavailable for the test.

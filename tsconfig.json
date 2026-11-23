@@ -3,7 +3,7 @@
     "target": "ES2022", "module": "NodeNext", "strict": true,
     "noUncheckedIndexedAccess": true, "noUnusedLocals": true,
     "noUnusedParameters": true, "outDir": "dist", "rootDir": ".",
-    "skipLibCheck": true, "sourceMap": true
+    "skipLibCheck": true, "jsx": "react-jsx", "noEmit": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "web/**/*.ts", "web/**/*.tsx", "scripts/build.ts"]
 }

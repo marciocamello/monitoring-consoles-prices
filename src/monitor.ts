@@ -13,6 +13,7 @@ export class Monitor {
   private readonly queued = new Map<string, Store>();
   private readonly shutdown = new AbortController();
   private timer: NodeJS.Timeout | undefined;
+  private readonly listeners = new Set<() => void>();
 
   constructor(private readonly db: Repository, private readonly reader: ShopReader,
     private readonly channels: () => Channel[], private readonly afterStore: () => Promise<void>,
@@ -24,6 +25,13 @@ export class Monitor {
 
   state() {
     return { busy: [...this.running.keys()], queued: [...this.queued.keys()], stopping: this.shutdown.signal.aborted };
+  }
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  private changed(): void {
+    for (const listener of this.listeners) listener();
   }
   start(): void {
     this.tick();
@@ -51,6 +59,7 @@ export class Monitor {
     const store = stores.find(entry => entry.id === id);
     if (!store) return false;
     this.queued.set(id, store);
+    this.changed();
     return true;
   }
   private drain(): void {
@@ -64,8 +73,9 @@ export class Monitor {
       if (!this.db.shops().find(row => row.id === id)?.enabled) continue;
       const run = this.run(shop).catch(error => {
         if (!this.shutdown.signal.aborted) log("error", "store.failed", { store: id, error: errorText(error) });
-      }).finally(() => { this.running.delete(id); this.drain(); });
+      }).finally(() => { this.running.delete(id); this.changed(); this.drain(); });
       this.running.set(id, run);
+      this.changed();
       activeGroups.add(group);
     }
   }
@@ -93,6 +103,7 @@ export class Monitor {
         log("warn", "store.paused", { store: store.id, product: product.id, resumeAt: new Date(retryAt).toISOString() });
       }
       this.db.record(product, result, at, this.channels(), physical);
+      this.changed();
       const { pickupKey: _pickupKey, ...online } = result;
       log("info", "product.checked", { store: store.id, product: product.id, url: product.url, ...online,
         physical: physical && {
@@ -149,6 +160,7 @@ export class Monitor {
     this.shutdown.abort();
     clearInterval(this.timer);
     this.queued.clear();
+    this.changed();
     await this.idle();
   }
 }

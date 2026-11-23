@@ -1,12 +1,14 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    npm ci
-    if ($LASTEXITCODE) { throw 'npm ci failed.' }
+    bun scripts/require-bun.mjs
+    if ($LASTEXITCODE) { throw 'Install or update Bun before running this script.' }
+    bun install --frozen-lockfile
+    if ($LASTEXITCODE) { throw 'bun install failed.' }
     $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path (Get-Location) '.browser'
-    npx playwright install --only-shell chromium
+    bun node_modules/playwright/cli.js install --only-shell chromium
     if ($LASTEXITCODE) { throw 'Chromium installation failed.' }
-    npm run build
+    bun run build
     if ($LASTEXITCODE) { throw 'Build failed.' }
 } finally {
     Pop-Location

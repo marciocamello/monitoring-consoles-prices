@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 
-export const root = resolve(import.meta.dirname, "../..");
+export const root = resolve(import.meta.dirname, "..");
 const envFile = resolve(root, ".env");
 if (existsSync(envFile)) process.loadEnvFile(envFile);
 function integer(name: string, fallback: number, minimum: number, maximum: number): number {
@@ -11,6 +11,7 @@ function integer(name: string, fallback: number, minimum: number, maximum: numbe
 }
 export const config = {
   port: integer("PS5_PORT", 4177, 1024, 65535),
+  lan: process.env.PS5_LAN === "true",
   dataDir: resolve(root, process.env.PS5_DATA_DIR || "data"),
   concurrency: integer("PS5_CONCURRENCY", 2, 1, 3),
   timeout: integer("PS5_TIMEOUT_MS", 25000, 5000, 90000),

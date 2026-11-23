@@ -1,10 +1,11 @@
+import "./require-bun.mjs";
 import { fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const main = new URL("../dist/src/main.js", import.meta.url);
+const main = new URL("../src/main.ts", import.meta.url);
 
 if (process.argv.length > 2) {
   await import(main.href);
@@ -13,16 +14,18 @@ if (process.argv.length > 2) {
 }
 
 function watchMonitor() {
-  const compiler = fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url));
   let worker;
   let queued;
   let rebuilding = false;
   let pending = false;
   let stopping = false;
+  let restartRequired = true;
   const watchers = [
-    watch(new URL("../src/", import.meta.url), { recursive: true }, schedule),
+    watch(new URL("../src/", import.meta.url), { recursive: true }, () => schedule(true)),
+    watch(new URL("../web/", import.meta.url), { recursive: true }, () => schedule(false)),
+    watch(new URL("../public/", import.meta.url), { recursive: true }, () => schedule(false)),
     watch(root, (_event, name) => {
-      if (name === ".env" || name === "tsconfig.json") schedule();
+      if (name === ".env" || name === ".env.local" || name === "tsconfig.json") schedule(true);
     }),
   ];
   for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"]) {
@@ -31,8 +34,9 @@ function watchMonitor() {
   for (const watcher of watchers) watcher.on("error", fail);
   void rebuild();
 
-  function schedule() {
+  function schedule(restart = false) {
     if (stopping) return;
+    restartRequired ||= restart;
     clearTimeout(queued);
     queued = setTimeout(() => void rebuild(), 250);
   }
@@ -82,17 +86,23 @@ function watchMonitor() {
       return;
     }
     rebuilding = true;
+    const restart = restartRequired;
+    restartRequired = false;
     try {
-      const build = spawn(process.execPath, [compiler, "-p", "tsconfig.json", "--noEmitOnError"], {
+      const build = spawn(process.execPath, ["run", "build"], {
         cwd: root, stdio: "inherit",
       });
       const [code] = await once(build, "exit");
       if (stopping) return;
       if (code === 0) {
-        if (worker) console.log("Recarregando o monitor…");
-        await stopWorker();
-        if (!stopping) startWorker();
+        if (worker && !restart) worker.send("dashboard", () => {});
+        else {
+          if (worker) console.log("A reiniciar o monitor…");
+          await stopWorker();
+          if (!stopping) startWorker();
+        }
       } else {
+        restartRequired ||= restart;
         console.error("Build falhou. À espera da próxima alteração.");
       }
     } catch (error) {

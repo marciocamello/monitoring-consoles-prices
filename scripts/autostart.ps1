@@ -7,10 +7,10 @@ $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 switch ($Action) {
     'Install' {
-        $node = (Get-Command node.exe).Source
-        if (-not (Test-Path -LiteralPath (Join-Path $project 'dist/src/main.js'))) { throw 'Run scripts/install.ps1 first.' }
+        $bun = (Get-Command bun.exe).Source
+        if (-not (Test-Path -LiteralPath (Join-Path $project 'dist/ui/index.html'))) { throw 'Run scripts/install.ps1 first.' }
         $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" "{1}"' -f (Join-Path $PSScriptRoot 'run-monitor.ps1'), $node
+        $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" "{1}"' -f (Join-Path $PSScriptRoot 'run-monitor.ps1'), $bun
         $launch = New-ScheduledTaskAction -Execute $powerShell -Argument $arguments -WorkingDirectory $project
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
         $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
@@ -24,7 +24,7 @@ switch ($Action) {
     'Run' { Start-ScheduledTask -TaskName $taskName }
     'Stop' {
         Push-Location $project
-        try { npm run stop } finally { Pop-Location }
+        try { bun run stop } finally { Pop-Location }
     }
     'Status' {
         if ($task) { $task | Get-ScheduledTaskInfo } else { Write-Output 'Task is not registered.' }
