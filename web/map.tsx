@@ -1,11 +1,53 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { useEffect, useRef } from "react";
-import { branchLabels, distanceText, type Branch, type Product } from "./data.js";
+import { useEffect, useRef, useState } from "react";
+import { branchLabels, distanceText, type Branch, type Coordinates, type Product } from "./data.js";
 
 export interface BranchOffer { branch: Branch; item: Product; product: string; km: number | null }
 export interface MapFocus { storeId: string; branchId: string; product?: string }
 const rank = { AVAILABLE: 0, LOW: 1, DISPLAY: 2, NONE: 3, UNKNOWN: 4 };
+
+function addBaseMap(map: L.Map) {
+  map.attributionControl.setPrefix(false);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+  }).addTo(map);
+}
+
+export function LocationPicker({ location, confirm }: {
+  location: Coordinates | null; confirm: (coordinates: Coordinates) => void;
+}) {
+  const surface = useRef<HTMLDivElement>(null);
+  const [point, setPoint] = useState(location);
+  useEffect(() => {
+    if (!surface.current) return;
+    const map = L.map(surface.current, { scrollWheelZoom: false, maxZoom: 19 })
+      .setView(location ?? [39.6, -8.1], location ? 11 : 6);
+    addBaseMap(map);
+    let marker: L.CircleMarker | undefined;
+    function mark(position: Coordinates) {
+      if (marker) marker.setLatLng(position);
+      else marker = L.circleMarker(position, { radius: 8, color: "#193482", fillColor: "#6382ff", fillOpacity: 1,
+        interactive: false }).addTo(map);
+    }
+    if (location) mark(location);
+    map.on("click", event => {
+      const position: Coordinates = [event.latlng.lat, event.latlng.wrap().lng];
+      mark(position);
+      setPoint(position);
+    });
+    return () => { map.remove(); };
+  }, [location]);
+
+  return <div className="mb-3">
+    <p className="muted mb-2">Toca num ponto no mapa para definir o centro da pesquisa.</p>
+    <div ref={surface} className="location-map" role="region" aria-label="Mapa para escolher a localização" />
+    <div className="map-toolbar mt-2">
+      <button disabled={!point} onClick={() => { if (point) confirm(point); }}>Usar este ponto</button>
+      {point && <span className="muted" role="status">{point[0].toFixed(4)}, {point[1].toFixed(4)}</span>}
+    </div>
+  </div>;
+}
 export function osmLink(branch: Branch): string {
   const url = new URL("https://www.openstreetmap.org");
   if (branch.coordinates) {
@@ -33,10 +75,7 @@ export function StockMap({ offers, focus }: { offers: BranchOffer[]; focus: MapF
     }
     if (!groups.size) return;
     const map = L.map(container, { scrollWheelZoom: false, maxZoom: 19 });
-    map.attributionControl.setPrefix(false);
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-    }).addTo(map);
+    addBaseMap(map);
     const pins = L.featureGroup().addTo(map);
     let focused: L.Marker | undefined;
     for (const group of groups.values()) {

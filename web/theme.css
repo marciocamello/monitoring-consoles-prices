@@ -1,2 +1,5 @@
+@import "@fontsource-variable/instrument-sans/index.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "./tokens.css";
 @import "tailwindcss";
-@import "../public/app.css";
+@import "../public/app.css" layer(components);

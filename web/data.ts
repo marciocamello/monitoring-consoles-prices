@@ -12,6 +12,7 @@ const product = observation.extend({
   id: z.string(), storeId: z.string(), store: z.string(), model: z.string(), storage: z.number(),
   url: z.url(), enabled: z.number(), physicalAt: optionalNumber, previousCents: optionalNumber,
   deliveryPortugal: optionalNumber, lastConfirmed: optionalText, lastPrice: optionalNumber,
+  campaignMinimum: optionalNumber,
 });
 const alert = z.object({
   id: z.number(), productId: z.string(), at: z.number(), reasons: z.string(),
@@ -28,6 +29,13 @@ const snapshot = z.object({
   productNames: z.record(z.string(), z.string()), productBundles: z.record(z.string(), z.string()),
   markets: z.record(z.string(), z.object({ code: z.string(), currency: z.string() })),
   catalogLinks: z.record(z.string(), z.url()),
+  campaign: z.object({ enabled: z.boolean(), from: optionalText, through: optionalText, active: z.boolean(),
+    windowFrom: z.string(), windowThrough: z.string() }),
+  ai: z.object({ provider: z.enum(["off", "ollama", "lmstudio"]), model: z.string(), autoApply: z.boolean(), status: z.string() }),
+  listings: z.array(z.object({ id: z.string(), storeId: z.string(), category: z.string(), family: z.string(),
+    model: z.string(), reference: z.string(), title: z.string(), threshold: optionalNumber, active: z.number(),
+    referenceVerified: z.number(), familyId: z.number(), variantId: z.number() })),
+  rules: z.array(z.object({ id: z.number(), productId: z.string(), status: z.string(), note: z.string() })),
 });
 const historyResult = z.object({ rows: z.array(observation.extend({ id: z.number() })) });
 const branches = z.array(z.object({
@@ -67,8 +75,8 @@ export function distanceKm(a: Coordinates, b: Coordinates): number {
   return 12742 * Math.asin(Math.sqrt(Math.min(1, h)));
 }
 export const productName = (state: Snapshot, item: Product) => [
-  state.productNames[item.id] ?? state.models[item.model],
-  item.storage < 1000 ? item.storage + " GB" : item.storage / 1000 + " TB",
+  state.listings.find(listing => listing.id === item.id && listing.model === "general")?.title ?? state.productNames[item.id] ?? state.models[item.model],
+  item.storage ? item.storage < 1000 ? item.storage + " GB" : item.storage / 1000 + " TB" : null,
   state.productBundles[item.id],
 ].filter(Boolean).join(" · ");
 export const mapProduct = (state: Snapshot, item: Product) =>

@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "packageManager": "bun@1.4.5",
-  "engines": { "bun": ">=1.4.5" },
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "scripts": {
     "build": "bun run typecheck && bun scripts/build.ts",
     "typecheck": "bun node_modules/typescript/bin/tsc -p tsconfig.json",
@@ -12,9 +14,14 @@
     "dev": "bun scripts/watch.mjs",
     "check": "bun src/main.ts --once",
     "stop": "bun src/main.ts --stop",
-    "test:toast": "bun src/main.ts --test-toast"
+    "test:toast": "bun src/main.ts --test-toast",
+    "ai:benchmark": "bun scripts/benchmark-ai.ts"
   },
   "dependencies": {
+    "@fontsource-variable/instrument-sans": "5.2.5",
+    "@fontsource/jetbrains-mono": "5.2.5",
+    "@radix-ui/react-dialog": "^1.3.1",
+    "@radix-ui/react-tabs": "^1.2.1",
     "cheerio": "^1.2.0",
     "leaflet": "1.9.4",
     "playwright": "^1.65.1",
