@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { Offers, History, PhysicalStock, ProductLink, Retailers } from "./dashboard.js";
-import { branchesOf, distanceKm, mapProduct, money, productName, readLocal, request, time, useLocal, useMonitor, visibleBranch,
+import { History, OnlineOffers, PhysicalNotice, PhysicalStock, ProductCards, Retailers, groupBranches, productGroups,
+  type DetailTab } from "./dashboard.js";
+import { AlertsMenu } from "./alerts.js";
+import { branchesOf, distanceKm, mapProduct, productName, readLocal, request, time, useLocal, useMonitor, visibleBranch,
   type Coordinates, type Product } from "./data.js";
 import { LocationPicker, StockMap, type MapFocus } from "./map.js";
 import { Settings } from "./settings.js";
 import { Catalog } from "./catalog.js";
 import { Modal } from "./ui/dialog.js";
-import { Button, Icon } from "./ui/form.js";
+import { Button, Icon, TabsContent, TabsList, TabsRoot, TabsTrigger } from "./ui/form.js";
 import "./theme.css";
 
 type Theme = "system" | "light" | "dark";
@@ -34,7 +36,8 @@ function App() {
   const [location, setLocation] = useLocal<Coordinates | null>("location", null);
   const [mapSelection, setMapSelection] = useLocal("map-product", "");
   const [coordinateDraft, setCoordinateDraft] = useLocal<[string, string]>("coordinate-draft", ["", ""]);
-  const [modal, setModal] = useState<"filters" | "settings" | "map" | "history" | "catalog">();
+  const [modal, setModal] = useState<"filters" | "settings" | "map" | "history" | "catalog" | "stores" | "product">();
+  const [detail, setDetail] = useState<{ key: string; tab: DetailTab }>();
   const [modalOpen, setModalOpen] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const [focus, setFocus] = useState<MapFocus | null>(null);
@@ -96,6 +99,7 @@ function App() {
   }
   const modalProps = { open: modalOpen, close: () => setModalOpen(false), restoreFocus: () => opener.current?.focus() };
   function openHistory(item: Product) { setHistory(item); openModal("history"); }
+  function openProduct(key: string, tab: DetailTab) { setDetail({ key, tab }); openModal("product"); }
   const showMap = (selected?: MapFocus) => { setFocus(selected ?? null); openModal("map"); };
   const busy = sending || (!!scanStart && scanStart === state) || Boolean(state && (state.monitor.busy.length || state.monitor.queued.length));
   const monitorStatus = !connected ? (state ? "Sem ligação ao monitor" : "A ligar…") :
@@ -122,28 +126,26 @@ function App() {
     km: location && branch.coordinates ? distanceKm(location, branch.coordinates) : null,
   }))).filter(entry => !activeRadius || entry.km !== null && entry.km <= Number(activeRadius))
     .sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity)) : [];
-  const onMap = state ? stock.filter(entry => focus?.product
-    ? entry.item.id === focus.product : !options.has(mapSelection) || mapProduct(state, entry.item) === mapSelection) : [];
+  const onMap = state ? stock.filter(entry => focus?.products
+    ? focus.products.includes(entry.item.id) : !options.has(mapSelection) || mapProduct(state, entry.item) === mapSelection) : [];
   const latest = Math.max(0, ...online.map(item => item.at ?? 0));
-  const alertState: Record<string, string> = { pending: "Pendente", sending: "A enviar", sent: "Enviado", failed: "Falhou",
-    uncertain: "Envio por confirmar", disabled: "Desativado" };
-
-  const alertKind = (reasons: string) => /f[ií]sica|loja f/i.test(reasons) ? "physical" : /pre[çc]o|limite|desc/i.test(reasons) ? "price" : "restock";
-  const dayFormat = new Intl.DateTimeFormat("pt-PT", { weekday: "long", day: "2-digit", month: "2-digit" });
-  const dayLabel = (at: number) => {
-    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 86400000);
-    return days === 0 ? "Hoje" : days === 1 ? "Ontem" : dayFormat.format(at);
-  };
+  const onlineIds = new Set(online.map(item => item.id));
+  const physicalIds = new Set(physical.map(item => item.id));
+  const dealIds = state?.campaign.active && dealsOnly ? onlineIds : null;
+  const groups = state ? productGroups(state, chosen, models)
+    .filter(group => !dealIds || group.items.some(item => dealIds.has(item.id))) : [];
+  const openGroup = detail && groups.find(group => group.key === detail.key);
   const pulse = !connected ? "pm-pulse pm-pulse--off" : busy ? "pm-pulse pm-pulse--busy" : "pm-pulse";
 
   return <>
     <header className="pm-header" ref={header}><div className="shell pm-header__inner">
       <div className="pm-header__brand"><span className="pm-header__eyebrow">Portugal · Stock e preços</span><h1 className="pm-header__title">Monitor de Produtos</h1></div>
-      <nav className="pm-header__nav" aria-label="Secções"><a href="#online">Online</a><a href="#physical">Lojas físicas</a><a href="#stores">Lojas</a><a href="#alerts-title">Alertas</a></nav>
       <div className="pm-header__actions">
         <span className={pulse} role="status">{monitorStatus}</span>
         <Button variant="outline" aria-haspopup="dialog" aria-label="Filtros" disabled={!state} onClick={() => openModal("filters")}><Icon name="filter" /><span className="label">Filtros</span></Button>
         <Button variant="outline" aria-haspopup="dialog" aria-label="Catálogo" disabled={!state} onClick={() => openModal("catalog")}><Icon name="box" /><span className="label">Catálogo</span></Button>
+        <Button variant="outline" aria-haspopup="dialog" aria-label="Lojas" disabled={!state} onClick={() => openModal("stores")}><Icon name="store" /><span className="label">Lojas</span></Button>
+        {state && <AlertsMenu state={state} />}
         <Button variant="outline" size="icon" aria-label={themeLabels[theme] + ". Mudar para " + themeLabels[nextTheme].toLowerCase()}
           title={themeLabels[theme]} onClick={() => setTheme(nextTheme)}><Icon name={theme === "system" ? "auto" : theme === "light" ? "sun" : "moon"} /></Button>
         <Button variant="outline" size="icon" aria-haspopup="dialog" aria-label="Definições" title="Definições" disabled={!state} onClick={() => openModal("settings")}><Icon name="settings" /></Button>
@@ -160,43 +162,16 @@ function App() {
             <small>Os preços são comparados com o mínimo observado nos 30 dias anteriores, por oferta e vendedor.</small></div>
           <label><input type="checkbox" checked={dealsOnly} onChange={event => setDealsOnly(event.target.checked)} /> Só abaixo do mínimo</label>
         </div>}
-        <section id="online" aria-labelledby="offers-title">
-          <div className="section-heading"><div className="lead"><h2 id="offers-title">Melhores preços online</h2>
-            <small>{latest ? "Atualizado " + time(latest) : "À espera da primeira verificação"} · ofertas confirmadas com entrega em Portugal</small></div></div>
-          <Offers state={state} items={online} models={models} />
-        </section>
-        <section id="physical" aria-labelledby="physical-title">
-          <div className="section-heading"><div className="lead"><h2 id="physical-title">Stock em loja física</h2>
-            <small>{location ? activeRadius ? "Até " + activeRadius + " km da tua localização" : "Ordenado por distância" : "Define a tua localização em Filtros para ordenar por distância"}</small></div>
-            <Button variant="outline" onClick={() => showMap()}><Icon name="map" />Abrir mapa</Button></div>
-          <PhysicalStock state={state} items={physical} offers={stock} radius={activeRadius} showMap={showMap} history={openHistory} />
-        </section>
-        <section id="stores" aria-labelledby="retailers-title">
-          <div className="section-heading"><div className="lead"><h2 id="retailers-title">Lojas e produtos online</h2>
-            <small>Última tentativa por produto · lojas com stock primeiro</small></div></div>
-          <Retailers state={state} items={online} connected={connected && !sending} scan={id => void scan(id)}
-            history={openHistory} />
-        </section>
-        <section aria-labelledby="alerts-title">
-          <div className="section-heading"><div className="lead"><h2 id="alerts-title">Histórico de alertas</h2>
-            <small>Windows{state.telegramConfigured ? " e Telegram" : ""} · últimos {state.alerts.length}</small></div></div>
-          <div className="pm-panel">{state.alerts.length ? <ul className="pm-feed">{state.alerts.map((alert, index) => {
-            const item = state.products.find(product => product.id === alert.productId);
-            const kind = alertKind(alert.reasons);
-            const day = dayLabel(alert.at);
-            const failed = alert.state === "failed" || alert.state === "uncertain";
-            return <li key={alert.id + ":" + alert.channel} className="contents">
-              {(index === 0 || dayLabel(state.alerts[index - 1]!.at) !== day) && <div className="feed-day">{day}</div>}
-              <article className={"pm-alert pm-alert--" + kind}>
-                <span className="pm-alert__icon"><Icon name={kind === "price" ? "down" : kind === "physical" ? "pin" : "box"} /></span>
-                <div><p className="pm-alert__title">{item ? <><ProductLink state={state} item={item} /> · {item.store}</> : alert.productId}</p>
-                  <p>{alert.reasons}{alert.cents !== null && " · " + money(alert.cents, item ? state.markets[item.storeId]?.currency : undefined)}</p>
-                  <p className="pm-alert__meta">{alert.channel === "windows" ? "Windows" : "Telegram"} · <span className={failed ? "failed" : undefined}>
-                    {alertState[alert.state] ?? alert.state}</span>{alert.error && " · " + alert.error}</p></div>
-                <time className="pm-alert__time" dateTime={new Date(alert.at).toISOString()}>{time(alert.at)}</time>
-              </article>
-            </li>;
-          })}</ul> : <p className="empty borderless">Ainda não há alertas.</p>}</div>
+        <section id="products" aria-labelledby="products-title">
+          <div className="section-heading"><div className="lead"><h2 id="products-title">Produtos</h2>
+            <small>{latest ? "Atualizado " + time(latest) : "À espera da primeira verificação"} · {location ? activeRadius
+              ? "lojas até " + activeRadius + " km de ti" : "lojas ordenadas por distância" : "define a localização em Filtros para ver as lojas mais próximas"}</small></div>
+            <Button variant="outline" onClick={() => showMap()}><Icon name="map" />Mapa geral</Button></div>
+          <div className="stack g-4">
+            <PhysicalNotice state={state} items={physical} />
+            <ProductCards state={state} groups={groups} online={onlineIds} physical={physicalIds} stock={stock} located={Boolean(location)}
+              open={openProduct} showMap={showMap} />
+          </div>
         </section>
       </>}
     </main>
@@ -275,6 +250,25 @@ function App() {
     {state && modal === "catalog" && <Modal title="Catálogo" {...modalProps}><Catalog state={state} connected={connected} /></Modal>}
     {modal === "map" && <Modal title="Mapa de stock físico" {...modalProps} wide="x">
       <StockMap key={onMap.map(({ item, branch }) => item.id + ":" + branch.id + ":" + branch.status).join(",")} offers={onMap} focus={focus} />
+    </Modal>}
+    {state && modal === "stores" && <Modal title="Lojas e produtos online" {...modalProps} wide>
+      <Retailers state={state} items={online} connected={connected && !sending} scan={id => void scan(id)} history={openHistory} />
+    </Modal>}
+    {state && modal === "product" && openGroup && <Modal title={openGroup.title} {...modalProps} wide>
+      <TabsRoot value={detail!.tab} onValueChange={tab => setDetail({ key: openGroup.key, tab: tab as DetailTab })} className="stack g-4">
+        <TabsList aria-label="Stock do produto">
+          <TabsTrigger value="online">Online ({openGroup.items.filter(item => onlineIds.has(item.id)).length} lojas)</TabsTrigger>
+          <TabsTrigger value="physical">Lojas físicas ({groupBranches(openGroup, stock).length})</TabsTrigger>
+        </TabsList>
+        <TabsContent value="online"><OnlineOffers state={state} items={openGroup.items.filter(item => onlineIds.has(item.id))} history={openHistory} /></TabsContent>
+        <TabsContent value="physical" className="stack g-4">
+          {groupBranches(openGroup, stock).some(offer => offer.branch.coordinates) && <div><Button variant="outline" size="sm"
+            onClick={() => showMap({ products: openGroup.items.map(item => item.id) })}><Icon name="map" />Ver no mapa</Button></div>}
+          <PhysicalStock state={state} items={openGroup.items.filter(item => physicalIds.has(item.id))}
+            offers={stock.filter(offer => openGroup.items.includes(offer.item))} radius={activeRadius} showMap={showMap}
+            history={openHistory} clearRadius={() => setRadius("")} />
+        </TabsContent>
+      </TabsRoot>
     </Modal>}
     {state && modal === "history" && history && <Modal title={productName(state, history) + " · " + history.store} {...modalProps} wide>
       <History item={history} currency={state.markets[history.storeId]?.currency} />

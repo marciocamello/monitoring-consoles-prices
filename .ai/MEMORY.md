@@ -5,6 +5,7 @@
 ## Estado atual
 
 - O monitor acompanha PS5 e Xbox em Portugal, na UE e nos EUA. Ofertas internacionais qualificadas exigem evidência de entrega em Portugal. Os adaptadores da Worten e FNAC também consultam stock físico quando as respetivas fontes respondem.
+- O dashboard é uma grelha de cards por produto: melhor preço confirmado, indicadores de stock online e em loja física que abrem o detalhe em abas, as 5 lojas mais próximas e mapa só desse produto. O mapa geral fica na secção. As tabelas por retalhista estão no modal Lojas e os alertas num dropdown do cabeçalho com contador de novos (`alerts-seen` no browser).
 - O dashboard tem filtros múltiplos por modelo, mercado, produto no mapa e distância. Filtros, localização e rascunhos ficam no armazenamento local do browser. O botão Guardar envia preferências e definições de lojas para SQLite.
 - Bun serve o dashboard React, compilado com Tailwind, e valida pedidos com Zod. O WebSocket envia observações e estados de fila. O botão de verificação fica desativado até receber os resultados da ronda. O browser reconecta quando perde a comunicação.
 - O Bun reaproveita o histórico e o esquema SQLite. O monitor inclui timeout, concorrência, retry limitado, confirmação de observações positivas, pausa por retalhista e deduplicação de alertas. Windows e Telegram continuam a usar os canais existentes.

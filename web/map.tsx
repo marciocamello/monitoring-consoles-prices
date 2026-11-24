@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { branchLabels, distanceText, type Branch, type Coordinates, type Product } from "./data.js";
 
 export interface BranchOffer { branch: Branch; item: Product; product: string; km: number | null }
-export interface MapFocus { storeId: string; branchId: string; product?: string }
+export interface MapFocus { storeId?: string; branchId?: string; products?: string[] }
 const rank = { AVAILABLE: 0, LOW: 1, DISPLAY: 2, NONE: 3, UNKNOWN: 4 };
 
 function addBaseMap(map: L.Map) {

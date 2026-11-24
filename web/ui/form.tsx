@@ -39,6 +39,7 @@ const paths = {
   sun: <><circle cx="8" cy="8" r="3" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" /></>,
   moon: <path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z" />,
   auto: <><circle cx="8" cy="8" r="5.5" /><path d="M8 2.5v11" /><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor" /></>,
+  store: <><path d="M2.5 6.5 3.5 3h9l1 3.5" /><path d="M2.5 6.5a1.8 1.8 0 0 0 3.7 0 1.8 1.8 0 0 0 3.6 0 1.8 1.8 0 0 0 3.7 0" /><path d="M3.5 8.5v5h9v-5M6.5 13.5v-3h3v3" /></>,
   bell: <><path d="M4 7a4 4 0 0 1 8 0c0 3 1.5 4.5 1.5 4.5h-11S4 10 4 7z" /><path d="M6.5 13.5a1.5 1.5 0 0 0 3 0" /></>,
 };
 export function Icon({ name }: { name: keyof typeof paths }) {

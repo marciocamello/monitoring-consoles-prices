@@ -32,60 +32,152 @@ function dealLabel(state: Snapshot, item: Product): string | null {
   return null;
 }
 
-export function Offers({ state, items, models }: { state: Snapshot; items: Product[]; models: string[] }) {
-  const families = new Map(state.listings.filter(listing => items.some(item => item.id === listing.id)).map(listing => [listing.id, listing]));
-  const groups = new Map<string, { title: string; items: Product[] }>();
+export interface ProductGroup { key: string; title: string; variants: string[]; items: Product[] }
+export type DetailTab = "online" | "physical";
+
+export function productGroups(state: Snapshot, items: Product[], models: string[]): ProductGroup[] {
+  const families = new Map(state.listings.map(listing => [listing.id, listing]));
+  const groups = new Map<string, ProductGroup>();
   for (const item of items) {
     const listing = families.get(item.id);
     if (item.model !== "general" && models.length && !models.includes(item.model)) continue;
     const key = item.model === "general" ? listing?.referenceVerified ? "variant-" + listing.variantId : item.id : item.model;
-    const group = groups.get(key) ?? { title: item.model === "general"
-      ? [listing?.family, listing?.reference].filter(Boolean).join(" · ") : state.models[item.model] ?? item.model, items: [] };
+    const group = groups.get(key) ?? { key, title: item.model === "general"
+      ? [listing?.family, listing?.reference].filter(Boolean).join(" · ") : state.models[item.model] ?? item.model, variants: [], items: [] };
     group.items.push(item);
     groups.set(key, group);
   }
-  if (!groups.size) return <p className="empty">Sem produtos para estes filtros.</p>;
-  return <div id="offers" className="cards">
-    {[...groups].map(([key, group]) => {
-      const variants = [...new Set(group.items.map(item => state.productNames[item.id]).filter(Boolean))];
-      const shops = new Set(group.items.map(item => item.storeId)).size;
-      const available = group.items.filter(item => item.enabled && item.status === "IN_STOCK" && item.cents !== null && isDeliverable(state, item))
-        .sort((a, b) => (a.cents ?? 0) - (b.cents ?? 0));
+  for (const group of groups.values())
+    group.variants = [...new Set(group.items.map(item => state.productNames[item.id]).filter((name): name is string => Boolean(name)))];
+  return [...groups.values()];
+}
+
+/** Online offers that count: in stock, priced and deliverable to Portugal, cheapest first. */
+export function confirmedOffers(state: Snapshot, items: Product[]) {
+  return items.filter(item => item.enabled && item.status === "IN_STOCK" && item.cents !== null && isDeliverable(state, item))
+    .sort((a, b) => (a.cents ?? 0) - (b.cents ?? 0));
+}
+/** One entry per branch (nearest first), even when several listings of the group report it. */
+export function groupBranches(group: ProductGroup, stock: BranchOffer[]) {
+  const ids = new Set(group.items.map(item => item.id));
+  const seen = new Set<string>();
+  return stock.filter(offer => {
+    const key = offer.item.storeId + ":" + offer.branch.id;
+    if (!ids.has(offer.item.id) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+const NEAREST = 5;
+
+export function ProductCards({ state, groups, online, physical, stock, located, open, showMap }: {
+  state: Snapshot; groups: ProductGroup[]; online: Set<string>; physical: Set<string>; stock: BranchOffer[]; located: boolean;
+  open: (key: string, tab: DetailTab) => void; showMap: (focus: MapFocus) => void;
+}) {
+  if (!groups.length) return <p className="empty">Sem produtos para estes filtros.</p>;
+  return <div id="products" className="cards">
+    {groups.map(group => {
+      const onlineItems = group.items.filter(item => online.has(item.id));
+      const physicalItems = group.items.filter(item => physical.has(item.id));
+      const available = confirmedOffers(state, onlineItems);
       const byCurrency = ["EUR", "USD"].map(currency => available.filter(item => state.markets[item.storeId]?.currency === currency))
         .filter(list => list.length);
       const primary = byCurrency[0]?.[0];
+      const currency = primary ? state.markets[primary.storeId]?.currency : undefined;
       const deal = primary ? dealLabel(state, primary) : null;
-      const head = <div className="pm-price__head">
-        <div><h3 className="pm-price__model">{group.title}</h3>{variants.length > 0 && <p className="pm-price__variant">{variants.join(" · ")}</p>}</div>
-        {deal && <Badge status="DEAL" label={deal} />}
-      </div>;
-      if (!primary) {
-        const seen = group.items.filter(item => item.lastPrice !== null).sort((a, b) => (a.lastPrice ?? 0) - (b.lastPrice ?? 0))[0];
-        return <article key={key} className="pm-price pm-price--empty">{head}
-          <div className="pm-price__value">Sem oferta confirmada</div>
-          {seen && <p className="pm-price__meta"><span>Último preço visto {money(seen.lastPrice, state.markets[seen.storeId]?.currency)}</span><span>{seen.store}</span></p>}
-          <div className="pm-price__foot"><span>{shops === 1 ? "1 loja consultada" : shops + " lojas consultadas"}</span>
-            <Badge status="OUT_OF_STOCK" label="Sem stock confirmado" /></div>
-        </article>;
-      }
-      const currency = state.markets[primary.storeId]?.currency;
-      const offers = byCurrency[0]!.length;
-      return <article key={key} className={"pm-price" + (deal ? " pm-price--deal" : "")}>{head}
-        <div className="pm-price__value">{money(primary.cents, currency)}
-          {primary.previousCents !== null && primary.previousCents > (primary.cents ?? 0) && <del>{money(primary.previousCents, currency)}</del>}</div>
-        <p className="pm-price__meta"><a href={primary.url} {...external}>{primary.store}</a>
-          {state.productBundles[primary.id] && <span>{state.productBundles[primary.id]}</span>}
-          <span>{offers === 1 ? "1 oferta" : offers + " ofertas"}</span>
-          {state.markets[primary.storeId]?.code !== "PT" && <span>Entrega PT confirmada</span>}</p>
-        {byCurrency.slice(1).map(list => <p key={list[0]!.id} className="pm-price__alt"><span>Melhor em {state.markets[list[0]!.storeId]?.currency} · {list[0]!.store}</span>
-          <strong>{money(list[0]!.cents, state.markets[list[0]!.storeId]?.currency)}</strong></p>)}
-        <div className="pm-price__foot">
-          <span>{state.campaign.active ? primary.campaignMinimum === null ? "Histórico insuficiente"
-            : "Mínimo 30 dias · " + money(primary.campaignMinimum, currency) : "Verificado " + time(primary.at)}</span>
-          <Badge status="IN_STOCK" />
+      const branches = groupBranches(group, stock);
+      const nearest = branches.slice(0, NEAREST);
+      const shops = new Set(onlineItems.map(item => item.storeId)).size;
+      const partial = physicalItems.some(item => item.physicalStatus && item.physicalStatus !== "OK");
+      const seen = primary ? undefined : onlineItems.filter(item => item.lastPrice !== null).sort((a, b) => (a.lastPrice ?? 0) - (b.lastPrice ?? 0))[0];
+      const ids = group.items.map(item => item.id);
+      return <article key={group.key} data-product={group.key}
+        className={"pm-product" + (deal ? " pm-product--deal" : "") + (primary ? "" : " pm-product--empty")}>
+        <div className="pm-price__head">
+          <div><h3 className="pm-price__model">{group.title}</h3>
+            {group.variants.length > 0 && <p className="pm-price__variant">{group.variants.join(" · ")}</p>}</div>
+          {deal && <Badge status="DEAL" label={deal} />}
+        </div>
+        <div>
+          <div className="pm-price__value">{primary ? <>{money(primary.cents, currency)}
+            {primary.previousCents !== null && primary.previousCents > (primary.cents ?? 0) && <del>{money(primary.previousCents, currency)}</del>}</>
+            : "Sem oferta confirmada"}</div>
+          {primary ? <p className="pm-price__meta"><a href={primary.url} {...external}>{primary.store}</a>
+            {state.productBundles[primary.id] && <span>{state.productBundles[primary.id]}</span>}
+            {state.markets[primary.storeId]?.code !== "PT" && <span>Entrega PT confirmada</span>}
+            {state.campaign.active && primary.campaignMinimum !== null && <span>Mínimo 30 dias {money(primary.campaignMinimum, currency)}</span>}</p>
+            : seen && <p className="pm-price__meta"><span>Último preço visto {money(seen.lastPrice, state.markets[seen.storeId]?.currency)}</span><span>{seen.store}</span></p>}
+        </div>
+        <div className="pm-indicators">
+          <button type="button" className={"pm-indicator" + (available.length ? " pm-indicator--on" : "")} onClick={() => open(group.key, "online")}
+            aria-label={"Stock online: " + available.length + " ofertas em " + shops + " lojas. Ver ofertas"}>
+            <span className="pm-indicator__label">Online</span>
+            <strong className="pm-indicator__value">{available.length}</strong>
+            <span className="pm-indicator__sub">{available.length === 1 ? "oferta" : "ofertas"} · {shops} {shops === 1 ? "loja" : "lojas"}</span>
+          </button>
+          {physicalItems.length > 0 && <button type="button"
+            className={"pm-indicator" + (branches.length ? " pm-indicator--on" : "") + (partial ? " pm-indicator--warn" : "")}
+            onClick={() => open(group.key, "physical")} aria-label={"Stock em loja física: " + branches.length + " lojas. Ver lojas"}>
+            <span className="pm-indicator__label">Lojas físicas</span>
+            <strong className="pm-indicator__value">{branches.length}</strong>
+            <span className="pm-indicator__sub">{partial ? "Consulta parcial" : branches.length === 1 ? "loja com stock" : "lojas com stock"}</span>
+          </button>}
+        </div>
+        {nearest.length > 0 && <ul className="pm-nearest" aria-label={located ? "Lojas mais próximas" : "Lojas com stock"}>
+          {nearest.map(({ branch, item, km }) => <li key={item.storeId + ":" + branch.id}>
+            <span className={"pm-nearest__dot " + branch.status} title={branchLabels[branch.status]} aria-hidden="true" />
+            {branch.coordinates ? <button type="button" className="pm-nearest__name" title={(branch.address ?? branch.city ?? "") + " · Ver no mapa"}
+              onClick={() => showMap({ storeId: item.storeId, branchId: branch.id, products: ids })}>{branch.name}</button>
+              : <a className="pm-nearest__name" href={osmLink(branch)} {...external}>{branch.name}</a>}
+            <span className="pm-nearest__meta">{km !== null ? distanceText.format(km) + " km" : branchLabels[branch.status]}</span>
+          </li>)}
+        </ul>}
+        <div className="pm-product__foot">
+          <Button variant="ghost" size="sm" onClick={() => open(group.key, branches.length > NEAREST || !onlineItems.length ? "physical" : "online")}>
+            {branches.length > NEAREST ? "Ver mais " + (branches.length - NEAREST) + " lojas" : "Ver detalhes"}</Button>
+          {branches.some(offer => offer.branch.coordinates) && <Button variant="outline" size="sm"
+            onClick={() => showMap({ products: ids })}><Icon name="map" />Mapa</Button>}
         </div>
       </article>;
     })}
+  </div>;
+}
+
+export function OnlineOffers({ state, items, history }: { state: Snapshot; items: Product[]; history: (item: Product) => void }) {
+  if (!items.length) return <p className="empty">Sem lojas online para este produto.</p>;
+  const rank = (item: Product) => item.status === "IN_STOCK" && isDeliverable(state, item) ? 0 : item.status === "IN_STOCK" ? 1 : 2;
+  const sorted = [...items].sort((a, b) => rank(a) - rank(b) || (a.cents ?? a.lastPrice ?? Infinity) - (b.cents ?? b.lastPrice ?? Infinity));
+  return <div className="pm-store"><div className="table-scroll"><table><thead><tr>{["Loja", "Preço", "Estado", "Verificado", ""]
+    .map((value, index) => <th key={index} className={index === 4 ? "actions" : undefined}>{value}</th>)}</tr></thead>
+    <tbody>{sorted.map(item => {
+      const currency = state.markets[item.storeId]?.currency;
+      return <tr key={item.id}>
+        <td className="product"><a href={item.url} {...external}>{item.store}</a><small>{productName(state, item)}</small></td>
+        <td className="price">{money(item.cents, currency)}{" "}
+          {item.cents !== null && item.previousCents !== null && item.previousCents > item.cents && <del>{money(item.previousCents, currency)}</del>}
+          {item.cents === null && item.lastPrice !== null && <span className="sub">Último {money(item.lastPrice, currency)}</span>}</td>
+        <td><Badge status={item.status} />
+          {state.markets[item.storeId]?.code !== "PT" && item.status && <span className="sub">{item.deliveryPortugal === 1
+            ? "Entrega para Portugal confirmada" : item.deliveryPortugal === 0 ? "Sem entrega para Portugal" : "Entrega para Portugal por confirmar"}</span>}
+          {item.lastConfirmed && item.lastConfirmed !== item.status && <span className="sub">Último confirmado · {stateLabels[item.lastConfirmed]}</span>}</td>
+        <td className="dim" title={item.at ? new Date(item.at).toLocaleString("pt-PT") : undefined}>{time(item.at)}</td>
+        <td className="actions"><div className="row-actions"><Evidence value={item.evidence} />
+          <Button variant="outline" size="sm" onClick={() => history(item)}>Histórico</Button></div></td>
+      </tr>;
+    })}</tbody></table></div></div>;
+}
+
+export function PhysicalNotice({ state, items }: { state: Snapshot; items: Product[] }) {
+  const incompleteIds = new Set(items.filter(item => item.physicalStatus && item.physicalStatus !== "OK").map(item => item.storeId));
+  const incomplete = state.stores.filter(shop => incompleteIds.has(shop.id));
+  if (!incomplete.length) return null;
+  return <div className="pm-notice pm-notice--warning" role="status"><span className="pm-notice__icon" aria-hidden="true">!</span>
+    <div className="pm-notice__body"><strong className="pm-notice__title">Stock físico incompleto</strong>
+      <ul className="pm-notice__list">{incomplete.map(shop => <li key={shop.id}>
+        {shop.name}{items.some(item => item.storeId === shop.id && item.physicalStatus === "BLOCKED") && " · Acesso limitado"}
+        {(shop.retryAt ?? 0) > Date.now() && " · Pausa até " + time(shop.retryAt)}
+      </li>)}</ul></div>
   </div>;
 }
 
@@ -153,15 +245,16 @@ function pickupSummary(item: { physicalStatus: string | null; physicalBranches: 
     (display ? " · " + display + " em exposição" : "") + (item.physicalStatus === "PARTIAL" ? " · Consulta parcial" : "")
     : item.physicalStatus ? stateLabels[item.physicalStatus] ?? "Consulta " + item.physicalStatus : "Por verificar";
 }
-export function PhysicalStock({ state, items, offers, radius, showMap, history }: {
+export function PhysicalStock({ state, items, offers, radius, showMap, history, clearRadius }: {
   state: Snapshot; items: Product[]; offers: BranchOffer[]; radius: string; showMap: (focus: MapFocus) => void;
-  history: (item: Product) => void;
+  history: (item: Product) => void; clearRadius: () => void;
 }) {
+  const products = items.map(item => item.id);
   const reports = new Map<string, BranchOffer[]>();
   for (const offer of offers) reports.set(offer.item.id, [...reports.get(offer.item.id) ?? [], offer]);
   const remaining = items.filter(item => !branchesOf(item.physicalBranches).some(visibleBranch));
-  const incompleteIds = new Set(items.filter(item => item.physicalStatus && item.physicalStatus !== "OK").map(item => item.storeId));
-  const incomplete = state.stores.filter(shop => incompleteIds.has(shop.id));
+  const hiddenByDistance = Boolean(radius) && remaining.length < items.length && reports.size === 0;
+  const incomplete = items.some(item => item.physicalStatus && item.physicalStatus !== "OK");
   function card(item: Product, list: BranchOffer[]) {
     return <article key={item.id} className="pickup-card">
       <div className="pickup-card__head"><div><h3><ProductLink state={state} item={item} /></h3>
@@ -172,7 +265,7 @@ export function PhysicalStock({ state, items, offers, radius, showMap, history }
         <span className="pm-branch__addr">{branch.address ?? branch.city}</span>
         <div className="pm-branch__actions">
           {km !== null && <span className="pm-branch__dist">{distanceText.format(km)} km</span>}
-          {branch.coordinates ? <Button variant="outline" size="sm" onClick={() => showMap({ storeId: item.storeId, branchId: branch.id, product: item.id })}>
+          {branch.coordinates ? <Button variant="outline" size="sm" onClick={() => showMap({ storeId: item.storeId, branchId: branch.id, products })}>
             <Icon name="pin" />Ver no mapa</Button> : <a href={osmLink(branch)} {...external}>Procurar no OpenStreetMap</a>}
           {branch.telephone && /^\+?\d{7,15}$/.test(branch.telephone.replace(/\s/g, "")) && <a href={"tel:" + branch.telephone.replace(/\s/g, "")}>{branch.telephone}</a>}
         </div>
@@ -184,18 +277,15 @@ export function PhysicalStock({ state, items, offers, radius, showMap, history }
     </article>;
   }
   return <div className="pickup-results">
-    {incomplete.length > 0 && <div className="pm-notice pm-notice--warning" role="status"><span className="pm-notice__icon" aria-hidden="true">!</span>
-      <div className="pm-notice__body"><strong className="pm-notice__title">Consultas de stock físico incompletas</strong>
-        <ul className="pm-notice__list">{incomplete.map(shop => <li key={shop.id}>
-          {shop.name}{(shop.retryAt ?? 0) > Date.now() && " · Pausa até " + time(shop.retryAt)}
-        </li>)}</ul></div>
-    </div>}
+    <PhysicalNotice state={state} items={items} />
     {reports.size ? [...reports.values()].map(list => card(list[0]!.item, list)) :
-      <p className="empty">{!items.length ? "Sem produtos para estes filtros." : radius ?
-        "Sem stock físico com localização conhecida a até " + radius + " km. Aumenta o raio em Filtros." : incomplete.length ?
-          "A última consulta não permitiu confirmar stock físico." :
+      <div className="empty">{hiddenByDistance ? <>
+        <p>As lojas reportadas ficam fora dos {radius} km ou ainda não têm coordenadas.</p>
+        <Button variant="outline" size="sm" onClick={clearRadius}>Mostrar todas as distâncias</Button>
+      </> : <p>{!items.length ? "Sem produtos para estes filtros." : incomplete ?
+          "A última consulta ficou incompleta. O stock físico atual está por confirmar." :
           items.some(item => item.physicalStatus === "OK") ? "Sem stock físico confirmado nas lojas consultadas." :
-            "Ainda não há consultas de stock físico."}</p>}
+            "Ainda não há consultas de stock físico."}</p>}</div>}
     {remaining.length > 0 && <details className="more-results"><summary>Outros resultados e histórico de stock ({remaining.length})</summary>
       <div className="pickup-results more-results__list">{remaining.map(item => card(item, []))}</div></details>}
   </div>;
