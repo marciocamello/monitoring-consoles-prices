@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Offers, History, PhysicalStock, ProductLink, Retailers } from "./dashboard.js";
-import { branchesOf, distanceKm, mapProduct, money, productName, request, time, useLocal, useMonitor, visibleBranch,
+import { branchesOf, distanceKm, mapProduct, money, productName, readLocal, request, time, useLocal, useMonitor, visibleBranch,
   type Coordinates, type Product } from "./data.js";
 import { LocationPicker, StockMap, type MapFocus } from "./map.js";
 import { Settings } from "./settings.js";
@@ -10,7 +10,19 @@ import { Modal } from "./ui/dialog.js";
 import { Button, Icon } from "./ui/form.js";
 import "./theme.css";
 
+type Theme = "system" | "light" | "dark";
+const themes: Theme[] = ["system", "light", "dark"];
+const themeLabels: Record<Theme, string> = { system: "Tema automático", light: "Tema claro", dark: "Tema escuro" };
+function applyTheme(theme: Theme) {
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+}
+applyTheme(readLocal<Theme>("theme", "system"));
+
 function App() {
+  const [theme, setTheme] = useLocal<Theme>("theme", "system");
+  useEffect(() => applyTheme(theme), [theme]);
+  const nextTheme = themes[(themes.indexOf(theme) + 1) % themes.length]!;
   const { state, connected } = useMonitor();
   const [models, setModels] = useLocal<string[]>("models", []);
   const [market, setMarket] = useLocal("market", "");
@@ -132,6 +144,8 @@ function App() {
         <span className={pulse} role="status">{monitorStatus}</span>
         <Button variant="outline" aria-haspopup="dialog" aria-label="Filtros" disabled={!state} onClick={() => openModal("filters")}><Icon name="filter" /><span className="label">Filtros</span></Button>
         <Button variant="outline" aria-haspopup="dialog" aria-label="Catálogo" disabled={!state} onClick={() => openModal("catalog")}><Icon name="box" /><span className="label">Catálogo</span></Button>
+        <Button variant="outline" size="icon" aria-label={themeLabels[theme] + ". Mudar para " + themeLabels[nextTheme].toLowerCase()}
+          title={themeLabels[theme]} onClick={() => setTheme(nextTheme)}><Icon name={theme === "system" ? "auto" : theme === "light" ? "sun" : "moon"} /></Button>
         <Button variant="outline" size="icon" aria-haspopup="dialog" aria-label="Definições" title="Definições" disabled={!state} onClick={() => openModal("settings")}><Icon name="settings" /></Button>
         <Button id="check-all" aria-busy={busy} disabled={!connected || busy || state?.monitor.stopping ||
           !state?.stores.some(shop => shop.enabled)} onClick={() => void scan()}>{!busy && <Icon name="refresh" />}{busy ? "A verificar…" : "Verificar agora"}</Button>
