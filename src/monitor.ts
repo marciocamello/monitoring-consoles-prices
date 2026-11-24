@@ -14,6 +14,8 @@ export class Monitor {
   private readonly shutdown = new AbortController();
   private timer: NodeJS.Timeout | undefined;
   private readonly listeners = new Set<() => void>();
+  private readonly lookups = new Map<string, Promise<unknown>>();
+  private readonly lastLookup = new Map<string, number>();
 
   constructor(private readonly db: Repository, private readonly reader: ShopReader,
     private readonly channels: () => Channel[], private readonly afterStore: () => Promise<void>,
@@ -54,6 +56,22 @@ export class Monitor {
     this.drain();
     return accepted;
   }
+  async lookup<T>(store: Store, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const group = requestGroup(store);
+    if (this.shutdown.signal.aborted || this.lookups.has(group) ||
+        stores.some(entry => requestGroup(entry) === group && (this.running.has(entry.id) || this.queued.has(entry.id)))) {
+      throw new Error("A loja já tem uma consulta em curso ou na fila.");
+    }
+    const settings = this.db.shops().find(row => row.id === store.id);
+    const now = Date.now();
+    if ((settings?.retryAt ?? 0) > now) throw new Error("A loja está em pausa.");
+    if (now - (this.lastLookup.get(group) ?? 0) < 2000) throw new Error("Aguarda dois segundos entre consultas à mesma loja.");
+    this.lastLookup.set(group, now);
+    const task = Promise.resolve().then(() => action(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeout)])));
+    this.lookups.set(group, task);
+    try { return await task; }
+    finally { this.lookups.delete(group); this.drain(); }
+  }
   private enqueue(id: string): boolean {
     if (this.shutdown.signal.aborted || this.running.has(id) || this.queued.has(id)) return false;
     const store = stores.find(entry => entry.id === id);
@@ -68,10 +86,10 @@ export class Monitor {
     for (const [id, shop] of this.queued) {
       if (this.running.size >= this.concurrency) break;
       const group = requestGroup(shop);
-      if (activeGroups.has(group)) continue;
+      if (activeGroups.has(group) || this.lookups.has(group)) continue;
       this.queued.delete(id);
       if (!this.db.shops().find(row => row.id === id)?.enabled) continue;
-      const run = this.run(shop).catch(error => {
+      const run = this.run({ ...shop, products: this.db.productsFor(shop) }).catch(error => {
         if (!this.shutdown.signal.aborted) log("error", "store.failed", { store: id, error: errorText(error) });
       }).finally(() => { this.running.delete(id); this.changed(); this.drain(); });
       this.running.set(id, run);
@@ -84,6 +102,7 @@ export class Monitor {
     const deadline = Date.now() + this.shopTimeout(store.id);
     let restriction: string | undefined;
     const retries = { remaining: 1 };
+    const pickupViaPage = this.reader.pickupViaPage?.bind(this.reader);
     for (const product of store.products) {
       if (signal.aborted || !this.db.shops().find(row => row.id === store.id)?.enabled) return;
       const result = restriction
@@ -93,7 +112,13 @@ export class Monitor {
       const pickupSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.min(this.timeout, deadline - Date.now())))]);
       const physical: PhysicalResult | undefined = !supportsPickup(store.id) ? undefined :
         restriction || result.retryAt ? { status: "BLOCKED" as const, branches: [], evidence: ["Consulta física suspensa após restrição de acesso nesta ronda"] } :
-        await this.pickup(store.id, result, pickupSignal);
+        await this.pickup(store.id, result, pickupSignal, {
+          regionalPause: {
+            read: region => this.db.setting("pickup-retry:" + store.id + ":" + region),
+            save: (region, at) => this.db.saveSetting("pickup-retry:" + store.id + ":" + region, at),
+          },
+          browser: pickupViaPage && (signal => pickupViaPage(store, product, result, signal)),
+        });
       if (signal.aborted) return;
       const at = Date.now();
       if (!restriction && (result.status === "BLOCKED" || result.retryAt || physical?.status === "BLOCKED" ||
@@ -162,5 +187,6 @@ export class Monitor {
     this.queued.clear();
     this.changed();
     await this.idle();
+    await Promise.allSettled(this.lookups.values());
   }
 }

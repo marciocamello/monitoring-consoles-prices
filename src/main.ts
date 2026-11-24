@@ -5,6 +5,9 @@ import { Monitor } from "./monitor.js";
 import { Notifications, toast } from "./notify.js";
 import { localOrigin, serverFor } from "./api.js";
 import { allProducts, stores } from "./catalog.js";
+import { Discovery } from "./discovery.js";
+import { LocalAi } from "./local-ai.js";
+import { Repairs } from "./repairs.js";
 
 async function requestStop(): Promise<void> {
   const response = await fetch(localOrigin + "/api/state", { signal: AbortSignal.timeout(3000) });
@@ -36,7 +39,9 @@ async function main(): Promise<void> {
   const storeTimeouts = new Map(stores.map(store => [store.id, config.storeTimeout(store.id)]));
   prepareData();
   const db = new Repository(join(config.dataDir, "monitor.sqlite"));
-  const reader = new RetailReader();
+  const ai = new LocalAi(() => db.setting("ai"));
+  const repairs = new Repairs(db, ai);
+  const reader = new RetailReader(repairs.inspect.bind(repairs));
   const notify = new Notifications(db, telegram);
   const monitor = new Monitor(db, reader, () => notify.channels(), () => notify.flush(), config.concurrency, config.timeout,
     undefined, id => storeTimeouts.get(id) ?? 120000);
@@ -55,6 +60,8 @@ async function main(): Promise<void> {
       const closed = server.close();
       await monitor.stop();
       await reader.close();
+      await ai.close();
+      await repairs.close();
       await notify.flush();
       await closed;
       db.close();
@@ -64,7 +71,7 @@ async function main(): Promise<void> {
     return shuttingDown;
   }
   try {
-    server = serverFor(db, monitor, notify, requestShutdown);
+    server = serverFor(db, monitor, notify, requestShutdown, new Discovery(db, monitor, ai), ai);
   } catch (error) {
     db.close();
     if (process.connected) process.disconnect?.();

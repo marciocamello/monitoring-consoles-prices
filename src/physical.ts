@@ -2,7 +2,7 @@ import { load } from "cheerio";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorText } from "./config.js";
 import { fold, type Result } from "./extract.js";
-import { retryAfterAt } from "./access.js";
+import { retryAfterAt, temporaryHttpFailure } from "./access.js";
 
 export type BranchStatus = "AVAILABLE" | "LOW" | "DISPLAY" | "NONE" | "UNKNOWN";
 export interface Branch {
@@ -20,6 +20,7 @@ export interface PhysicalResult {
   evidence: string[];
   retryAt?: number;
 }
+export type BrowserPickupResult = PhysicalResult & { offer?: string };
 
 export const isBuyable = (state: BranchStatus) => state === "AVAILABLE" || state === "LOW";
 const worthStates = new Set<string>(["AVAILABLE", "LOW", "DISPLAY", "NONE"]);
@@ -86,21 +87,29 @@ export function parseFnacBranches(body: string): Branch[] {
 }
 
 const regions = [
-  { name: "Continente", latitude: "39.4", longitude: "-8.2" },
-  { name: "Madeira", latitude: "32.7", longitude: "-16.9" },
-  { name: "Açores", latitude: "37.8", longitude: "-25.6" },
+  { region: "mainland", name: "Continente", latitude: "39.4", longitude: "-8.2" },
+  { region: "madeira", name: "Madeira", latitude: "32.7", longitude: "-16.9" },
+  { region: "azores", name: "Açores", latitude: "37.8", longitude: "-25.6" },
 ];
+export const wortenPickupPath = "/worten-api/offers/get-offer-stock";
+
+export function isWortenPickup(url: URL, offer: string): boolean {
+  return url.origin === "https://www.worten.pt" && !url.username && !url.password &&
+    url.pathname === wortenPickupPath && url.searchParams.getAll("offerId").length === 1 &&
+    url.searchParams.get("offerId") === offer;
+}
+
 function pickupQueries(store: string, key: string) {
   if (store === "worten" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key)) {
-    return regions.map(({ name, latitude, longitude }) => ({
-      name, parse: parseWortenBranches, contentType: "json",
-      url: "https://www.worten.pt/worten-api/offers/get-offer-stock?" +
+    return regions.map(({ region, name, latitude, longitude }) => ({
+      region, name, parse: parseWortenBranches, contentType: "json",
+      url: "https://www.worten.pt" + wortenPickupPath + "?" +
         new URLSearchParams({ offerId: key, latitude, longitude, radius: "600" }),
     }));
   }
   if (store === "fnac" && /^\d{4,12}$/.test(key)) {
     return [3, 2, 9, 12, 37, 34].map(storeId => ({
-      name: "Fnac " + storeId, parse: parseFnacBranches, contentType: "html",
+      region: undefined, name: "Fnac " + storeId, parse: parseFnacBranches, contentType: "html",
       url: "https://www.fnac.pt/nav/api/storepickup/storepickuppopin?" + new URLSearchParams({
         prid: key, storeid: String(storeId), offerref: "00000000-0000-0000-0000-000000000000", catalog: "1",
       }),
@@ -109,24 +118,80 @@ function pickupQueries(store: string, key: string) {
   return [];
 }
 
-export async function checkPhysical(store: string, online: Result, signal: AbortSignal): Promise<PhysicalResult> {
-  const queries = pickupQueries(store, online.pickupKey ?? "");
+type PickupOptions = {
+  regionalPause?: { read: (region: string) => unknown; save: (region: string, at: number) => void };
+  transport?: (url: string, options: RequestInit) => Promise<Response>;
+  browser?: (signal: AbortSignal) => Promise<BrowserPickupResult | undefined>;
+};
+
+export async function checkPhysical(store: string, online: Result, signal: AbortSignal, {
+  regionalPause, transport = fetch, browser,
+}: PickupOptions = {}): Promise<PhysicalResult> {
+  let offer = online.pickupKey;
   const evidence: string[] = [];
   const branches = new Map<string, Branch>();
   let failed = false;
   let blocked = false;
   let retryAt: number | undefined;
+  let requested = false;
   if (online.status === "BLOCKED") return { status: "BLOCKED", branches: [], evidence: ["Página do produto bloqueada", ...online.evidence] };
   if (online.status === "ERROR") return { status: "ERROR", branches: [], evidence: ["Página do produto inacessível", ...online.evidence] };
-  if (!queries.length) return { status: "UNKNOWN", branches: [], evidence: ["Oferta própria ou variante sem identificação para consulta em loja"] };
+  const regionPaused = (region?: string) => {
+    const at = region && regionalPause?.read(region);
+    return typeof at === "number" && at > Date.now() ? at : undefined;
+  };
+  if (store === "worten" && browser && !regions.some(region => regionPaused(region.region))) {
+    const browserSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
+    let abortBrowser: () => void = () => {};
+    try {
+      browserSignal.throwIfAborted();
+      const cancelled = new Promise<never>((_, reject) => {
+        abortBrowser = () => reject(browserSignal.reason);
+        browserSignal.addEventListener("abort", abortBrowser, { once: true });
+      });
+      const observed = await Promise.race([browser(browserSignal), cancelled]);
+      if (observed?.status === "BLOCKED" || observed?.retryAt) {
+        return { status: observed.status, branches: observed.branches, evidence: observed.evidence, retryAt: observed.retryAt };
+      }
+      if (observed) {
+        offer ??= observed.offer;
+        evidence.push(...observed.evidence);
+        for (const branch of observed.branches) branches.set(branch.id, branch);
+      }
+    } catch (error) {
+      evidence.push("Playwright · consulta pelo botão incompleta: " + errorText(error));
+    } finally {
+      browserSignal.removeEventListener("abort", abortBrowser);
+    }
+  }
+  const queries = pickupQueries(store, offer ?? "");
+  if (!queries.length) {
+    return { status: "UNKNOWN", branches: [], evidence: [...evidence, "Oferta própria ou variante sem identificação para consulta em loja"] };
+  }
   for (const query of queries) {
     try {
       signal.throwIfAborted();
+      const regionalRetryAt = regionPaused(query.region);
+      if (regionalRetryAt) {
+        evidence.push(query.name + " · consulta regional em pausa até " + new Date(regionalRetryAt).toISOString());
+        failed = true;
+        continue;
+      }
+      if (requested) await delay(250, undefined, { signal });
+      requested = true;
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
-      const response = await fetch(query.url, { redirect: "manual", signal: requestSignal });
+      const response = await transport(query.url, { redirect: "manual", signal: requestSignal });
       const label = query.name + " · HTTP " + response.status;
-      retryAt = response.ok ? undefined : retryAfterAt(response.headers.get("retry-after"));
-      if ([401, 403, 429].includes(response.status) || retryAt) {
+      const requestedAt = response.ok ? undefined : retryAfterAt(response.headers.get("retry-after"));
+      if (query.region && temporaryHttpFailure(response.status) && requestedAt) {
+        regionalPause?.save(query.region, requestedAt);
+        evidence.push(label + " · falha regional, próxima consulta após " + new Date(requestedAt).toISOString());
+        failed = true;
+        await response.body?.cancel();
+        continue;
+      }
+      if ([401, 403, 429].includes(response.status) || requestedAt) {
+        retryAt = requestedAt;
         evidence.push(label + " · acesso restringido");
         await response.body?.cancel();
         blocked = true;
@@ -152,10 +217,10 @@ export async function checkPhysical(store: string, online: Result, signal: Abort
         const previous = branches.get(branch.id);
         if (previous && previous.status !== branch.status) {
           branches.set(branch.id, { ...branch, status: "UNKNOWN" });
+          if (previous.status !== "UNKNOWN") evidence.push(query.name + " · estado divergente para " + branch.name);
           failed = true;
         } else branches.set(branch.id, branch);
       }
-      if (query !== queries.at(-1)) await delay(250, undefined, { signal });
     } catch (error) {
       evidence.push(query.name + " · " + errorText(error));
       failed = true;

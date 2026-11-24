@@ -29,10 +29,14 @@
 - A versão Bun foi servida no IPv4 Wi-Fi do Windows. Uma observação live recuperou 12 lojas Worten com stock físico para a Slim Digital de 825 GB. A validação de rede foi feita a partir do próprio Windows. Falta teste num dispositivo separado.
 - O Bun 1.2.23 apresentou crash ao compilar Leaflet. A versão mínima foi fixada em 1.4.5 e há verificação antes do build. O utilizador confirmou que atualizou o Bun e voltou a iniciar o monitor. Vê o [postmortem](postmortems/2026-11-23-bun-leaflet.md).
 - O stock é temporal. Consulta [VALIDATION.md](../VALIDATION.md) para evidências históricas e recolhe novas observações antes de afirmar disponibilidade atual.
+- A secção física assinala consultas incompletas e abre o histórico de cada produto com as lojas observadas por data. O mapa usa apenas a última tentativa. Ver [incidente de 24 de novembro](postmortems/2026-11-24-stock-fisico.md).
+- A Worten pode consultar a oferta através do botão oficial em Chromium. A tentativa tem um prazo limitado e a consulta regional conserva a cobertura quando o botão não devolve dados. Estados divergentes da mesma loja ficam por confirmar.
 
 ## Próximas decisões
 
 - Priorizar estabilidade e compras reais nesta semana de Black Friday. Usar o [runbook](BLACK-FRIDAY.md) para testar o caminho de observação a alerta.
-- Generalizar o catálogo mantendo identificadores, histórico e limites existentes. Primeira especificação planeada em [specs/001-monitor-produtos-ia.md](specs/001-monitor-produtos-ia.md).
-- Começar a IA como experiência local opcional, em modo de observação, a partir de erros reais de normalização. Provider, modelo e métricas finais dependem do benchmark. O projeto ainda não faz inferência.
-- Reservar Hugging Face alojado para experiências autorizadas e minimizadas. Nenhum serviço externo é necessário para executar o monitor.
+- O catálogo geral, campanhas, descoberta e inferência local estão implementados. Ver o [roadmap](../docs/ROADMAP.md) e as [features](../features/README.md). O SSD Kingston NV1 de 1 TB foi validado em consulta real à Worten.
+- A pesquisa tem fichas oficiais conhecidas do Kingston NV1 de 1 TB na Worten e na PcComponentes. São candidatos à validação mesmo quando os catálogos ao vivo falham. O catálogo da Rádio Popular pode redirecionar para uma página de indisponibilidade.
+- A pesquisa geral consulta Worten e Continente por defeito, mantém os catálogos de SSD para consultas relevantes e oferece um link do Google filtrado pelas lojas aceites. Na validação, Continente devolveu fichas ao vivo e a pesquisa da Worten recebeu apenas a estrutura da página.
+- Avaliar um modelo local ativo contra um corpus rotulado antes de difundir promoção automática. O fornecedor vem desligado e a promoção é opt-in.
+- Escolher a licença e validar distribuição em outro PC. O [procedimento de operação](../docs/OPERATION.md) regista os critérios para o protótipo desktop.

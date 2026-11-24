@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { allProducts, models, stores, type Model } from "./catalog.js";
+import { models, stores, type Model } from "./catalog.js";
 
 const storeId = z.string().refine(id => stores.some(store => store.id === id), "Loja inválida");
-const productId = z.string().refine(id => allProducts.some(product => product.id === id), "Produto inválido");
+const productId = z.string().min(1).max(100);
 export const checkInput = z.object({ store: storeId.optional() }).strict();
 export const storeInput = z.object({ id: storeId, enabled: z.boolean(), minutes: z.number().int().min(10).max(1440) }).strict();
 export const preferencesInput = z.object({

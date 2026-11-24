@@ -1,6 +1,6 @@
 # 001 · Monitor de produtos gerais com IA opcional
 
-- Estado · Proposta
+- Estado · Arquivada. O roadmap e as especificações canónicas estão em [features/](../../features/README.md).
 - Data · 23 de novembro de 2026
 - Contexto · [Memória do projeto](../MEMORY.md) e [runbook Black Friday](../BLACK-FRIDAY.md)
 

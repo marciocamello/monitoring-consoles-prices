@@ -13,7 +13,7 @@ SDD neste repositório significa desenvolvimento orientado por especificação. 
 | Validação | Comandos, resultados, evidência real e limitações | É possível distinguir testes, simulações e observações live |
 | Entrega | Commit coerente, documentação e memória atualizadas | Critérios cumpridos ou pendências identificadas |
 
-Cria especificações em `specs/NNN-assunto.md` a partir do [modelo](templates/SPEC.md). Usa o estado **Proposta**, **Em curso**, **Validada** ou **Arquivada**. Uma proposta descreve o comportamento pretendido. A memória guarda o comportamento observado e as decisões adotadas.
+Cria especificações em [features/](../features/README.md) a partir do [modelo](templates/SPEC.md). Usa o estado **Proposta**, **Em curso**, **Validada** ou **Arquivada**. Uma proposta descreve o comportamento pretendido. A memória guarda o comportamento observado e as decisões adotadas.
 
 ## Validação prática
 

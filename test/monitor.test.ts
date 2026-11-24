@@ -9,7 +9,7 @@ import { failure, interpret, priceCents, variant, type Result, type Snapshot } f
 import { Monitor } from "../src/monitor.js";
 import { fromHtml, RetailReader } from "../src/retail.js";
 import { wortenOffer } from "../src/worten.js";
-import { parseFnacBranches, parseWortenBranches, type BranchStatus } from "../src/physical.js";
+import { checkPhysical, isWortenPickup, parseFnacBranches, parseWortenBranches, type BranchStatus } from "../src/physical.js";
 import { retryAfterAt } from "../src/access.js";
 import { radioCatalogEvidence, radioCatalogLinks } from "../src/radio.js";
 
@@ -244,6 +244,80 @@ test("manual and automatic checks both respect the retailer access pause", async
     await monitor.idle();
     assert.equal(attempts, 1);
   } finally { await monitor.stop(); db.close(); }
+});
+
+test("a Worten regional 502 pauses only that region and preserves stock in the rest of the round", async () => {
+  const db = new Repository(":memory:");
+  for (const shop of stores) db.shopSettings(shop.id, shop.id === worten.id, 60);
+  const checks: string[] = [];
+  const requests: string[] = [];
+  const transport = async (url: string) => {
+    const latitude = new URL(url).searchParams.get("latitude")!;
+    requests.push(latitude);
+    if (latitude === "32.7") return new Response(null, { status: 502, headers: { "Retry-After": "3600" } });
+    return Response.json({ code: "FOUND", entries: [{ status: "AVAILABLE", store: { id: latitude, name: latitude } }] });
+  };
+  const monitor = new Monitor(db, { async check(_store, product) {
+    checks.push(product.id);
+    return { ...observation("OUT_OF_STOCK", null), pickupKey: "11111111-1111-1111-1111-111111111111" };
+  } }, () => [], async () => {}, 1, 5000, async () => {}, undefined,
+  (store, online, signal, options) => checkPhysical(store, online, signal, { ...options, transport }));
+  try {
+    assert.equal(monitor.manual(worten.id), 1);
+    await monitor.idle();
+    assert.deepEqual(checks, worten.products.map(product => product.id));
+    assert.deepEqual(requests.slice(0, 3), ["39.4", "32.7", "37.8"]);
+    assert.deepEqual(requests.slice(3), checks.slice(1).flatMap(() => ["39.4", "37.8"]));
+    assert.ok(Number(db.setting("pickup-retry:worten:madeira")) > Date.now());
+    assert.equal(db.shops().find(shop => shop.id === worten.id)?.retryAt, null);
+    const products = db.summary().products.filter(product => product.storeId === worten.id);
+    assert.equal(products.length, checks.length);
+    for (const product of products) {
+      assert.equal(product.physicalStatus, "PARTIAL");
+      assert.match(String(product.physicalBranches), /37\.8/);
+      assert.match(String(product.physicalBranches), /39\.4/);
+      assert.doesNotMatch(String(product.physicalBranches), /32\.7/);
+    }
+  } finally { await monitor.stop(); db.close(); }
+});
+
+test("Worten uses browser evidence for the exact offer and keeps regional checks independent", async () => {
+  const offer = "11111111-1111-1111-1111-111111111111";
+  const endpoint = "https://www.worten.pt/worten-api/offers/get-offer-stock";
+  assert.equal(isWortenPickup(new URL(endpoint + "?offerId=" + offer), offer), true);
+  assert.equal(isWortenPickup(new URL(endpoint + "?offerId=" + offer + "&offerId=other"), offer), false);
+  assert.equal(isWortenPickup(new URL(endpoint.replace("worten.pt", "worten.pt.example.com") + "?offerId=" + offer), offer), false);
+  assert.equal(isWortenPickup(new URL(endpoint + "?offerId=other"), offer), false);
+  const online = { ...observation("OUT_OF_STOCK", null), pickupKey: offer };
+  const signal = new AbortController().signal;
+  const blocked = await checkPhysical("worten", online, signal, {
+    browser: async () => ({ status: "BLOCKED", branches: [], evidence: ["Playwright · desafio de acesso"] }),
+    transport: async () => { throw new Error("Regional transport should not run after a browser block"); },
+  });
+  assert.equal(blocked.status, "BLOCKED");
+  const merged = await checkPhysical("worten", { ...online, pickupKey: undefined }, signal, {
+    browser: async () => ({ status: "PARTIAL", offer, branches: [{ id: "39.4", name: "Loja A", status: "LOW" }],
+      evidence: ["Playwright · Ver stock em loja"] }),
+    transport: async url => {
+      const query = new URL(url);
+      assert.equal(query.searchParams.get("offerId"), offer);
+      const id = query.searchParams.get("latitude");
+      return Response.json({ code: "FOUND", entries: [{ status: id === "39.4" ? "NONE" : "AVAILABLE", store: { id, name: id } }] });
+    },
+  });
+  assert.equal(merged.status, "PARTIAL");
+  assert.equal(merged.branches.find(branch => branch.id === "39.4")?.status, "UNKNOWN");
+  assert.equal(merged.branches.filter(branch => branch.status === "AVAILABLE").length, 2);
+  assert.ok(merged.evidence.some(line => line.includes("estado divergente")));
+  const cancelled = new AbortController();
+  const pending = await checkPhysical("worten", online, cancelled.signal, {
+    browser: () => {
+      queueMicrotask(() => cancelled.abort(new Error("browser deadline test")));
+      return new Promise(() => {});
+    },
+  });
+  assert.equal(pending.status, "ERROR");
+  assert.match(pending.evidence[0] ?? "", /browser deadline test/);
 });
 
 test("SQLite restores last attempt, prices and alerts without sending the same event twice", () => {

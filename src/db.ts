@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { allProducts, international, models, priceCurrency, stores, type Model, type Product } from "./catalog.js";
+import { allProducts, international, models, priceCurrency, stores, type CatalogIdentity, type Model, type Product, type Store } from "./catalog.js";
+import { campaignInput, defaultCampaign } from "./campaign.js";
 import type { Result, Status } from "./extract.js";
 import { isBuyable, type Branch, type PhysicalResult } from "./physical.js";
 
@@ -64,6 +65,19 @@ export class Repository {
     const insertStore = this.db.prepare("INSERT OR IGNORE INTO stores (id,name) VALUES (?,?)");
     const insertProduct = this.db.prepare("INSERT OR IGNORE INTO products VALUES (?,?,?,?,?)");
     this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS catalog_families (id INTEGER PRIMARY KEY, category TEXT NOT NULL, brand TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(category,brand,name));
+        CREATE TABLE IF NOT EXISTS catalog_variants (id INTEGER PRIMARY KEY, familyId INTEGER NOT NULL REFERENCES catalog_families(id), reference TEXT NOT NULL, UNIQUE(familyId,reference));
+        CREATE TABLE IF NOT EXISTS catalog_listings (productId TEXT PRIMARY KEY REFERENCES products(id), variantId INTEGER NOT NULL REFERENCES catalog_variants(id), title TEXT NOT NULL, threshold INTEGER, active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS extraction_rules (
+          id INTEGER PRIMARY KEY, productId TEXT NOT NULL REFERENCES products(id), rule TEXT NOT NULL, status TEXT NOT NULL,
+          seenAt INTEGER NOT NULL, priorId INTEGER REFERENCES extraction_rules(id), note TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS extraction_by_product ON extraction_rules(productId,status,id DESC);
+      `);
+      if (!this.db.prepare("PRAGMA table_info(catalog_listings)").all().some(column => column.name === "referenceVerified")) {
+        this.db.exec("ALTER TABLE catalog_listings ADD COLUMN referenceVerified INTEGER NOT NULL DEFAULT 0");
+      }
       const storeColumns = this.db.prepare("PRAGMA table_info(stores)").all();
       if (!storeColumns.some(column => column.name === "retryAt")) this.db.exec("ALTER TABLE stores ADD COLUMN retryAt INTEGER");
       if (!storeColumns.some(column => column.name === "blockStreak")) {
@@ -81,8 +95,15 @@ export class Repository {
         for (const product of store.products) {
           const entry = insertProduct.run(product.id, store.id, product.model, product.storage, product.url);
           if (entry.changes) this.db.prepare("UPDATE stores SET lastFinished=NULL WHERE id=?").run(store.id);
+          const family = product.name ?? models[product.model as Model];
+          this.linkListing(product.id, {
+            category: "Consolas", brand: product.model.startsWith("xbox") ? "Microsoft" : "Sony", family,
+            reference: [product.model, product.storage, product.bundle].filter(Boolean).join("-"), title: family,
+          }, null);
         }
       }
+      const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
+      if (Number(version) < 1) this.db.exec("PRAGMA user_version = 1");
     });
   }
 
@@ -99,6 +120,84 @@ export class Repository {
   }
 
   close(): void { this.db.close(); }
+  setting(key: string): unknown {
+    const row = this.db.prepare("SELECT value FROM preferences WHERE key=?").get(key);
+    try { return typeof row?.value === "string" ? JSON.parse(row.value) : null; } catch { return null; }
+  }
+  saveSetting(key: string, value: unknown): void {
+    this.db.prepare("INSERT INTO preferences VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, JSON.stringify(value));
+  }
+  campaign() {
+    const result = campaignInput.safeParse(this.setting("campaign"));
+    return result.success ? result.data : defaultCampaign;
+  }
+  listings(storeId?: string) {
+    return this.db.prepare(`
+      SELECT p.id, p.storeId, p.url, p.model, f.category, f.name AS family, f.brand, v.reference, l.title,
+        l.threshold, l.active, l.referenceVerified, f.id AS familyId, v.id AS variantId
+      FROM catalog_listings l JOIN products p ON p.id=l.productId JOIN catalog_variants v ON v.id=l.variantId
+      JOIN catalog_families f ON f.id=v.familyId WHERE (? IS NULL OR p.storeId=?) ORDER BY p.rowid
+    `).all(storeId ?? null, storeId ?? null) as unknown as (CatalogIdentity & {
+      id: string; storeId: string; url: string; model: string; threshold: number | null; active: number;
+      referenceVerified: number; familyId: number; variantId: number;
+    })[];
+  }
+  addListing(store: Store, url: string, identity: CatalogIdentity, threshold: number | null, referenceVerified = false): string {
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT id FROM products WHERE storeId=? AND url=?").get(store.id, url);
+      if (existing) throw new Error("Este anúncio já está no catálogo.");
+      const id = "listing-" + crypto.randomUUID();
+      this.db.prepare("INSERT INTO products (id,storeId,model,storage,url) VALUES (?,?,'general',0,?)").run(id, store.id, url);
+      this.linkListing(id, identity, threshold);
+      if (referenceVerified) this.db.prepare("UPDATE catalog_listings SET referenceVerified=1 WHERE productId=?").run(id);
+      this.db.prepare("UPDATE stores SET lastFinished=NULL WHERE id=?").run(store.id);
+      return id;
+    });
+  }
+  private linkListing(id: string, identity: CatalogIdentity, threshold: number | null) {
+    this.db.prepare("INSERT OR IGNORE INTO catalog_families (category,brand,name) VALUES (?,?,?)").run(identity.category, identity.brand, identity.family);
+    const family = this.db.prepare("SELECT id FROM catalog_families WHERE category=? AND brand=? AND name=?").get(identity.category, identity.brand, identity.family)!;
+    this.db.prepare("INSERT OR IGNORE INTO catalog_variants (familyId,reference) VALUES (?,?)").run(Number(family.id), identity.reference);
+    const variant = this.db.prepare("SELECT id FROM catalog_variants WHERE familyId=? AND reference=?").get(Number(family.id), identity.reference)!;
+    this.db.prepare("INSERT OR IGNORE INTO catalog_listings (productId,variantId,title,threshold) VALUES (?,?,?,?)")
+      .run(id, Number(variant.id), identity.title, threshold);
+  }
+  listingSettings(id: string, active: boolean, threshold: number | null): boolean {
+    return Number(this.db.prepare("UPDATE catalog_listings SET active=?, threshold=? WHERE productId IN (SELECT id FROM products WHERE id=? AND model='general')")
+      .run(Number(active), threshold, id).changes) > 0;
+  }
+  productsFor(store: Store): Product[] {
+    return [...store.products, ...this.listings(store.id).filter(row => row.active && row.model === "general").map(row => ({
+      id: row.id, url: row.url, model: "general" as const, storage: 0, market: store.market,
+      identity: row, name: row.title, threshold: row.threshold,
+    }))];
+  }
+  productInfo(id: string) {
+    return stores.flatMap(store => this.productsFor(store).map(product => ({ ...product, storeId: store.id })))
+      .find(product => product.id === id);
+  }
+  rules(id?: string) {
+    return this.db.prepare(`SELECT id, productId, rule, status, seenAt, priorId, note FROM extraction_rules
+      WHERE (? IS NULL OR productId=?) ORDER BY id DESC LIMIT 100`).all(id ?? null, id ?? null) as unknown as {
+      id: number; productId: string; rule: string; status: string; seenAt: number; priorId: number | null; note: string;
+    }[];
+  }
+  addRule(productId: string, rule: unknown, seenAt: number, note: string): void {
+    this.db.prepare("INSERT INTO extraction_rules (productId,rule,status,seenAt,note) VALUES (?,?,'candidate',?,?)")
+      .run(productId, JSON.stringify(rule), seenAt, note);
+  }
+  ruleStatus(id: number, status: "active" | "rejected" | "retired", note: string): void {
+    this.transaction(() => {
+      if (status === "active") {
+        const scope = this.db.prepare("SELECT productId FROM extraction_rules WHERE id=?").get(id);
+        const prior = this.db.prepare(`SELECT id FROM extraction_rules WHERE productId=? AND status IN ('active','retired')
+          AND id<? ORDER BY id DESC LIMIT 1`).get(scope?.productId ?? null, id);
+        this.db.prepare("UPDATE extraction_rules SET status='retired' WHERE productId=? AND status='active' AND id<>?")
+          .run(scope?.productId ?? null, id);
+        this.db.prepare("UPDATE extraction_rules SET status=?, note=?, priorId=COALESCE(?,priorId) WHERE id=?").run(status, note, prior?.id ?? null, id);
+      } else this.db.prepare("UPDATE extraction_rules SET status=?, note=? WHERE id=?").run(status, note, id);
+    });
+  }
   recoverDeliveries(): void {
     this.db.exec("UPDATE deliveries SET state='uncertain', error='Process stopped during delivery' WHERE state='sending'");
   }
@@ -156,7 +255,10 @@ export class Repository {
       if (!channels.length) return;
       const reasons = [];
       if (result.cents && ["IN_STOCK", "OUT_OF_STOCK"].includes(result.status) && (!foreign || delivery === 1)) {
-        const threshold = priceCurrency(product.market) === "EUR" ? this.preferences().thresholds[product.model] : null;
+        const listing = product.model === "general" ? this.db.prepare("SELECT active,threshold FROM catalog_listings WHERE productId=?").get(product.id) : undefined;
+        if (listing?.active === 0) return;
+        const threshold = product.model === "general" ? typeof listing?.threshold === "number" ? listing.threshold : null :
+          priceCurrency(product.market) === "EUR" ? this.preferences().thresholds[product.model] : null;
         if (result.status === "IN_STOCK" && previous?.status === "OUT_OF_STOCK") reasons.push("Disponível novamente online");
         if (typeof oldPrice === "number" && result.cents < oldPrice) reasons.push("Preço baixou");
         if (result.status === "IN_STOCK" && threshold !== null && result.cents <= threshold &&
@@ -192,20 +294,25 @@ export class Repository {
     this.db.prepare("UPDATE deliveries SET state=?,finished=?,error=? WHERE alertId=? AND channel=?")
       .run(state, state === "sending" ? null : Date.now(), error, alert.id, alert.channel);
   }
-  summary() {
+  summary(campaignActive = false, now = Date.now()) {
     const products = this.db.prepare(`
-      SELECT p.*, s.name AS store, s.enabled, c.at, c.status, c.cents, c.previousCents, c.seller, c.title, c.evidence, c.deliveryPortugal,
+      SELECT p.*, s.name AS store, s.enabled * COALESCE(l.active,1) AS enabled, c.at, c.status, c.cents, c.previousCents, c.seller, c.title, c.evidence, c.deliveryPortugal,
         confirmed.status AS lastConfirmed, confirmed.at AS confirmedAt, priced.cents AS lastPrice,
-        pc.status AS physicalStatus, pc.branches AS physicalBranches, pc.evidence AS physicalEvidence, c.at AS physicalAt
+        pc.status AS physicalStatus, pc.branches AS physicalBranches, pc.evidence AS physicalEvidence, c.at AS physicalAt,
+        CASE WHEN ? AND c.status='IN_STOCK' AND c.seller IS NOT NULL THEN (
+          SELECT MIN(h.cents) FROM checks h WHERE h.productId=p.id AND h.seller=c.seller AND h.status='IN_STOCK'
+          AND h.at>=? AND h.id<c.id AND (c.deliveryPortugal IS NULL OR h.deliveryPortugal=1)
+        ) ELSE NULL END AS campaignMinimum
       FROM products p JOIN stores s ON p.storeId=s.id
+      LEFT JOIN catalog_listings l ON l.productId=p.id
       LEFT JOIN checks c ON c.id=(SELECT id FROM checks WHERE productId=p.id ORDER BY id DESC LIMIT 1)
       LEFT JOIN checks confirmed ON confirmed.id=(SELECT id FROM checks WHERE productId=p.id AND status IN ('IN_STOCK','OUT_OF_STOCK') ORDER BY id DESC LIMIT 1)
       LEFT JOIN checks priced ON priced.id=(SELECT id FROM checks WHERE productId=p.id AND cents IS NOT NULL AND status IN ('IN_STOCK','OUT_OF_STOCK') ORDER BY id DESC LIMIT 1)
       LEFT JOIN physical_checks pc ON pc.checkId=c.id
       ORDER BY s.rowid,p.rowid
-    `).all().filter(product => allProducts.some(active => active.id === product.id));
+    `).all(Number(campaignActive), now - 30 * 86400000).filter(product => product.model === "general" || allProducts.some(active => active.id === product.id));
     const alerts = this.db.prepare("SELECT a.id,a.reasons,c.at,a.cents,c.productId,d.channel,d.state,d.error FROM alerts a JOIN checks c ON a.checkId=c.id JOIN deliveries d ON a.id=d.alertId ORDER BY a.id DESC LIMIT 100").all();
-    return { products, alerts, stores: this.shops(), preferences: this.preferences() };
+    return { products, alerts, stores: this.shops(), preferences: this.preferences(), listings: this.listings() };
   }
   history(productId: string, before: number) {
     return this.db.prepare("SELECT c.*, x.previousStatus,x.previousPrice, pc.status AS physicalStatus, pc.branches AS physicalBranches, pc.evidence AS physicalEvidence FROM checks c LEFT JOIN changes x ON x.checkId=c.id LEFT JOIN physical_checks pc ON pc.checkId=c.id WHERE c.productId=? AND c.id<? ORDER BY c.id DESC LIMIT 100").all(productId, before);

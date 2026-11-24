@@ -6,6 +6,7 @@ export interface Result {
   retryable?: boolean;
   deliveryPortugal?: boolean | null;
   pickupKey?: string;
+  referenceVerified?: boolean;
   status: Status;
   cents: number | null;
   previousCents: number | null;
@@ -125,6 +126,28 @@ const directSeller = (value: string, store: Store) => {
 export function failure(status: "UNKNOWN" | "ERROR" | "BLOCKED" | "LISTING_UNAVAILABLE", ...evidence: string[]): Result {
   return { status, cents: null, previousCents: null, seller: null, title: null, evidence };
 }
+export function repairReference(store: Store, product: Product, snap: Snapshot): Result | undefined {
+  if (!snap.canonical || !sameProductUrl(new URL(snap.canonical, product.url).href, product.url)) return;
+  const matches = documents(snap.jsonLd).filter(item => hasType(item, "Product") &&
+    [item.url, item["@id"]].some(value => typeof value === "string" && sameProductUrl(new URL(value, product.url).href, product.url)));
+  if (matches.length !== 1) return;
+  const item = matches[0]!;
+  const offer = object(item.offers);
+  const heading = string(item.name);
+  if (!heading || !offer || !hasType(offer, "Offer") || !availability(offer.availability) ||
+      term(offer.itemCondition ?? item.itemCondition) !== "NewCondition") return;
+  const seller = string(object(offer.seller)?.name) ?? string(offer.seller);
+  if (!seller || !directSeller(seller, store) || snap.seller && !directSeller(snap.seller, store)) return;
+  const result = interpret(store, product, { ...snap, canonical: product.url, heading, scope: null, purchase: null,
+    current: null, previous: null, soldOut: false, delivery: null, seller: null, storeOffer: undefined });
+  const shownPrice = priceCents(snap.current);
+  if (result.cents && result.title && result.seller && ["IN_STOCK", "OUT_OF_STOCK"].includes(result.status) &&
+      (!shownPrice || shownPrice === result.cents) &&
+      (!snap.soldOut || result.status === "OUT_OF_STOCK") && (snap.delivery !== false || result.status === "OUT_OF_STOCK") &&
+      (snap.purchase !== "enabled" || result.status === "IN_STOCK") && (snap.purchase !== "disabled" || result.status === "OUT_OF_STOCK") &&
+      (!snap.storeOffer || directSeller(snap.storeOffer.seller, store) &&
+        priceCents(snap.storeOffer.current) === result.cents && snap.storeOffer.stock === (result.status === "IN_STOCK"))) return result;
+}
 
 export function interpret(store: Store, product: Product, snap: Snapshot): Result {
   if (snap.canonical && !sameProductUrl(snap.canonical, product.url)) return failure("UNKNOWN", "Canonical URL does not match catalog product", snap.canonical);
@@ -142,8 +165,14 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
   const matches = tied.length ? tied : products.filter(x => !x.url && !x["@id"] && heading &&
     fold(string(x.name) ?? "") === fold(heading));
   const title = heading ?? string(matches[0]?.name);
-  const identified = title && variant(title, product);
-  if (!identified || identified.model !== product.model || identified.storage !== product.storage) {
+  const matchesIdentity = (name: string | null) => {
+    if (!name) return false;
+    if (product.identity) return fold(name).replace(/\s+/g, " ") === fold(product.identity.title).replace(/\s+/g, " ")
+      && !nonNew.test(fold(name));
+    const identified = variant(name, product);
+    return identified?.model === product.model && identified.storage === product.storage;
+  };
+  if (!matchesIdentity(title)) {
     return failure("UNKNOWN", "Primary title does not match catalog variant", title ?? "(missing heading)");
   }
   const evidence = ["Catalog identity matched: " + title];
@@ -162,11 +191,16 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
   if (seller && !directSeller(seller, store)) return failure("UNKNOWN", ...evidence, "Primary seller excluded: " + seller);
   const accepted = [];
   let listed = 0;
+  let referenceVerified = false;
   for (const item of matches) {
     const itemTitle = string(item.name);
-    const identifiedOffer = itemTitle && variant(itemTitle, product);
     if (item.itemCondition && term(item.itemCondition) !== "NewCondition") continue;
-    if (!identifiedOffer || identifiedOffer.model !== product.model || identifiedOffer.storage !== product.storage) continue;
+    if (!matchesIdentity(itemTitle)) continue;
+    const mpn = string(item.mpn);
+    if (mpn && product.identity && fold(mpn) !== fold(product.identity.reference)) {
+      return failure("UNKNOWN", ...evidence, "Manufacturer reference conflicts with the tracked variant");
+    }
+    if (mpn && product.identity && tied.includes(item)) referenceVerified = true;
     const offers = list(item.offers).flatMap(value => {
       const offer = resolve(value);
       if (!offer) return [];
@@ -180,9 +214,10 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
       if (offered) {
         const offeredUrl = offered.url ?? offered["@id"];
         const offeredTitle = string(offered.name);
-        const identity = offeredTitle && variant(offeredTitle, product);
+        const offeredMpn = string(offered.mpn);
         if (offeredUrl && !belongs(offeredUrl) ||
-            offeredTitle && (!identity || identity.model !== product.model || identity.storage !== product.storage)) continue;
+            offeredMpn && product.identity && fold(offeredMpn) !== fold(product.identity.reference) ||
+            offeredTitle && !matchesIdentity(offeredTitle)) continue;
       }
       if (offer.itemCondition && term(offer.itemCondition) !== "NewCondition") continue;
       const offerSeller = string(resolve(offer.seller)?.name) ?? string(offer.seller);
@@ -250,5 +285,5 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
     if (status === "IN_STOCK" && deliveryPortugal !== true) status = "UNKNOWN";
   }
   return { status, cents, previousCents: previous && cents && previous > cents ? previous : null, seller: chosenSeller, title, evidence,
-    deliveryPortugal: foreign ? deliveryPortugal : undefined };
+    deliveryPortugal: foreign ? deliveryPortugal : undefined, referenceVerified: referenceVerified || undefined };
 }

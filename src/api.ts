@@ -9,6 +9,9 @@ import type { Monitor } from "./monitor.js";
 import type { Notifications } from "./notify.js";
 import { radioCatalogUrl } from "./radio.js";
 import { checkInput, historyInput, preferencesInput, storeInput } from "./api-schemas.js";
+import { campaignInput, campaignState } from "./campaign.js";
+import { listingInput, listingSettingsInput, previewInput, searchInput, type Discovery } from "./discovery.js";
+import { aiSettings, type LocalAi } from "./local-ai.js";
 
 export const localOrigin = "http://127.0.0.1:" + config.port;
 const ui = join(root, "dist", "ui");
@@ -35,11 +38,13 @@ function ownOrigin(request: Request, ip: string): string | null {
   return config.lan && host?.endsWith(":" + config.port) && address && privateAddress(address) ? "http://" + host : null;
 }
 
-export function serverFor(db: Repository, monitor: Monitor, notify: Notifications, stop: () => void) {
+export function serverFor(db: Repository, monitor: Monitor, notify: Notifications, stop: () => void, discovery: Discovery, ai: LocalAi) {
   const token = randomBytes(32).toString("hex");
   let timer: ReturnType<typeof setTimeout> | undefined;
   function snapshot() {
-    return { ...db.summary(), dashboardRevision: statSync(join(ui, "index.html")).mtimeMs.toString(),
+    const campaign = campaignState(db.campaign());
+    return { ...db.summary(campaign.active), campaign, ai: ai.state(), rules: db.rules().slice(0, 30),
+      dashboardRevision: statSync(join(ui, "index.html")).mtimeMs.toString(),
       monitor: monitor.state(), telegramConfigured: notify.telegramConfigured,
       models, pickupRetailers: stores.filter(store => supportsPickup(store.id)).map(store => store.id),
       productBundles: Object.fromEntries(allProducts.flatMap(product => product.bundle ? [[product.id, bundles[product.bundle]]] : [])),
@@ -95,6 +100,43 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
           !timingSafeEqual(Buffer.from(candidate), Buffer.from(token))) return json(403, { error: "Pedido não autorizado" });
         if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return json(400, { error: "Esperado application/json" });
         const payload: unknown = await request.json().catch(() => null);
+        if (path === "/api/campaign") {
+          const input = campaignInput.safeParse(payload);
+          if (!input.success) return json(400, { error: "Define um período válido ou deixa ambas as datas vazias." });
+          db.saveSetting("campaign", input.data);
+          publish();
+          return json(200, { updated: true });
+        }
+        if (path === "/api/ai") {
+          const input = aiSettings.safeParse(payload);
+          if (!input.success) return json(400, { error: "Configuração de IA inválida." });
+          db.saveSetting("ai", input.data);
+          publish();
+          return json(200, { updated: true });
+        }
+        if (path === "/api/ai/test") {
+          if (ai.settings.provider === "off") return json(400, { error: "Guarda primeiro um fornecedor de IA local." });
+          const ready = await ai.probe();
+          publish();
+          return ready ? json(200, ai.state()) : json(503, { error: "O modelo não respondeu. Confirma o servidor, o modelo e se há uma inferência em curso." });
+        }
+        if (path === "/api/catalog/search" || path === "/api/catalog/preview" || path === "/api/catalog/add" || path === "/api/catalog/settings") {
+          try {
+            if (path === "/api/catalog/search") {
+              const input = searchInput.parse(payload);
+              return json(200, await discovery.search(input.query, input.external));
+            }
+            if (path === "/api/catalog/preview") return json(200, await discovery.preview(previewInput.parse(payload)));
+            if (path === "/api/catalog/add") {
+              const input = listingInput.parse(payload);
+              return json(201, { id: discovery.add(input.token, input.threshold) });
+            }
+            const input = listingSettingsInput.parse(payload);
+            return db.listingSettings(input.id, input.active, input.threshold) ? json(200, { updated: true }) : json(404, { error: "Anúncio desconhecido." });
+          } catch (error) {
+            return json(400, { error: errorText(error) });
+          } finally { publish(); }
+        }
         if (path === "/api/check") {
           const input = checkInput.safeParse(payload);
           return input.success ? json(202, { accepted: monitor.manual(input.data.store) }) : json(400, { error: "Loja inválida" });
@@ -132,11 +174,17 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
     }, 100);
   }
   const unsubscribe = monitor.subscribe(publish);
+  let phase = JSON.stringify(campaignState(db.campaign()));
+  const campaignClock = setInterval(() => {
+    const current = JSON.stringify(campaignState(db.campaign()));
+    if (current !== phase) { phase = current; publish(); }
+  }, 15000);
   return {
     publish,
     async close() {
       unsubscribe();
       clearTimeout(timer);
+      clearInterval(campaignClock);
       await server.stop(true);
     },
   };

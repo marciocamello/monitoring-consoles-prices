@@ -1,4 +1,8 @@
-# Console Stock Monitor Portugal
+# Product Monitor Portugal
+
+The monitor now supports a general product catalog, optional Black Friday campaigns and local AI for candidate ranking and evidence-checked extraction rules. See [docs/](docs/README.md) for setup, architecture and roadmap, and [features/](features/README.md) for acceptance criteria.
+
+Open **Catálogo → Pesquisar** to look for products by name, reference or capacity. The dashboard looks up public store pages by default. **Pesquisar no Google** opens a browser tab scoped to retailers supported by the catalog. Paste an official product link into **Adicionar** to validate the offer before tracking it. Some store search pages may only expose results in their own browser session.
 
 Development guidance lives in [AGENTS.md](AGENTS.md). The [project memory](.ai/MEMORY.md), [SDD workflow](.ai/WORKFLOW.md), [Black Friday runbook](.ai/BLACK-FRIDAY.md) and [product-monitor specification](.ai/specs/001-monitor-produtos-ia.md) record the current system and planned work.
 
@@ -38,7 +42,7 @@ Leave `bun start` or `bun run dev` open while editing. Changes in `web/` and `pu
 
 Local access uses `http://127.0.0.1:4177`. To use the dashboard on another device, set `PS5_LAN=true` in `.env` and restart the monitor. Run `ipconfig` on the Windows host and open `http://<private-ip>:4177` on a device connected to the same network. If Windows Firewall prompts, allow Bun on private networks. The dashboard requires no account, so everyone on the trusted network who can reach it can view stock and change its settings. Keep the port on the home network and avoid router port forwarding.
 
-Filters and drafts are stored separately in each browser and address. Browser geolocation is available on loopback. On a phone using plain HTTP, use **Filtros → Indicar coordenadas** to set the centre of the distance filter.
+Filters and drafts are stored separately in each browser and address. The browser requires a secure context for automatic geolocation. On a phone using the dashboard over plain HTTP, use **Filtros → Escolher no mapa** or **Indicar coordenadas** to set the centre of the distance filter. [W3C Geolocation](https://www.w3.org/TR/geolocation/)
 
 Online price limits apply to all storage variants of the chosen model. Restock alerts require a previous confirmed out-of-stock observation. Price-drop alerts compare with the last confirmed online price. The price-limit alert requires confirmed online stock when the offer first qualifies or crosses the threshold. A changing in-stock observation needs a second independent check. Simultaneous reasons are combined in one alert per channel.
 

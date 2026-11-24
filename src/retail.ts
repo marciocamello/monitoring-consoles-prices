@@ -1,10 +1,11 @@
 import { load, type CheerioAPI } from "cheerio";
 import { isAmazon, sameProductUrl, type Product, type Store } from "./catalog.js";
 import { failure, fold, interpret, variant, type Result, type Snapshot } from "./extract.js";
-import { chromium, type Browser, type BrowserContext } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page, type Response as PageResponse } from "playwright";
 import { config, errorText } from "./config.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { wortenOffer } from "./worten.js";
+import { isWortenPickup, parseWortenBranches, type BrowserPickupResult, type PhysicalResult } from "./physical.js";
 import { amazonSnapshot } from "./amazon.js";
 import { networkCode, retryAfterAt, temporaryHttpFailure, temporaryNetworkFailure } from "./access.js";
 import { radioCatalogEvidence, radioCatalogLinks, radioCatalogUrl } from "./radio.js";
@@ -104,8 +105,8 @@ function readSnapshot($: CheerioAPI, store: Store): Snapshot {
   };
 }
 
-function accessChallenge($: CheerioAPI): boolean {
-  return /^(?:just a moment|access denied|attention required|request blocked|robot check|captcha)\b/i.test($("title,h1").first().text().trim())
+export function accessChallenge($: CheerioAPI): boolean {
+  return /^(?:just a moment|um momento|access denied|acesso negado|attention required|request blocked|pedido bloqueado|robot check|captcha)\b/i.test($("title,h1").first().text().trim())
     || Boolean($("#challenge-form, #cf-challenge-running, iframe[src*='captcha'], #px-captcha, form[action*='validateCaptcha']").length);
 }
 
@@ -118,7 +119,8 @@ function withRetryAfter(result: Result, header?: string | null): Result {
   return result;
 }
 
-export function fromHtml(store: Store, product: Product, html: string, status: number): Result {
+type Inspect = (store: Store, product: Product, snapshot: Snapshot, html: string, original: Result) => Result;
+export function fromHtml(store: Store, product: Product, html: string, status: number, inspect?: Inspect): Result {
   const $ = load(html);
   const response = "HTTP " + status;
   if ([401, 403, 429].includes(status) || accessChallenge($)) return failure("BLOCKED", response, "Access denied, challenged or rate limited");
@@ -135,7 +137,8 @@ export function fromHtml(store: Store, product: Product, html: string, status: n
     result.evidence.push("Amazon direct new offer purchase button unconfirmed");
   }
   const identity = snapshot.heading ? variant(snapshot.heading, product) : null;
-  const matches = identity?.model === product.model && identity.storage === product.storage &&
+  const matches = (product.identity ? result.title !== null && result.seller !== null :
+    identity?.model === product.model && identity.storage === product.storage) &&
     (!snapshot.canonical || sameProductUrl(snapshot.canonical, product.url));
   if (matches && store.id === "worten" && fold(result.seller ?? "") === "worten" &&
       snapshot.storeOffer?.offerId && fold(snapshot.storeOffer.seller) === "worten") {
@@ -143,7 +146,7 @@ export function fromHtml(store: Store, product: Product, html: string, status: n
   }
   if (matches && store.id === "fnac") result.pickupKey = /\/a(\d+)$/.exec(new URL(product.url).pathname)?.[1];
   result.evidence.unshift(response);
-  return result;
+  return status === 200 && inspect && !isAmazon(store) ? inspect(store, product, snapshot, html, result) : result;
 }
 
 const dependencies: Record<string, string[]> = {
@@ -156,7 +159,7 @@ const dependencies: Record<string, string[]> = {
   sony: ["web.np.playstation.com", "static.playstation.com", "gmedia.playstation.com", "direct.playstation.com"],
 };
 
-async function htmlResponse(response: Response): Promise<string> {
+export async function htmlResponse(response: Response): Promise<string> {
   if (!response.headers.get("content-type")?.toLowerCase().includes("text/html")) {
     await response.body?.cancel();
     throw new Error("Expected text/html");
@@ -181,13 +184,16 @@ async function htmlResponse(response: Response): Promise<string> {
 
 export interface ShopReader {
   check(store: Store, product: Product, signal: AbortSignal): Promise<Result>;
+  pickupViaPage?(store: Store, product: Product, online: Result, signal: AbortSignal): Promise<BrowserPickupResult | undefined>;
 }
 
 export class RetailReader implements ShopReader {
+  constructor(private readonly inspect?: Inspect) {}
   private browser: Promise<Browser> | undefined;
   private readonly contexts = new Set<BrowserContext>();
   private closing = false;
   private browserRetryAt = 0;
+  private pickupPageInProgress = false;
   private radioCatalog?: {
     at: number;
     response: Promise<{ evidence: string[]; links: ReturnType<typeof radioCatalogLinks>; restriction?: Result }>;
@@ -232,7 +238,7 @@ export class RetailReader implements ShopReader {
     if (this.closing) throw new Error("Browser is shutting down");
     if (Date.now() < this.browserRetryAt) throw new Error("Chromium startup temporarily paused after a local error");
     this.browser ??= chromium.launch({
-      headless: true, channel: config.channel, timeout: 10000, handleSIGINT: false, handleSIGTERM: false,
+      headless: true, channel: config.channel, timeout: 22000, handleSIGINT: false, handleSIGTERM: false,
     }).then(browser => {
       browser.once("disconnected", () => { this.browser = undefined; });
       return browser;
@@ -285,7 +291,7 @@ export class RetailReader implements ShopReader {
         rejected.retryable = temporaryHttpFailure(status);
         return withRetryAfter(rejected, response.headers.get("retry-after"));
       }
-      const result = fromHtml(store, product, await htmlResponse(response), status);
+      const result = fromHtml(store, product, await htmlResponse(response), status, this.inspect);
       if (result.status === "BLOCKED") withRetryAfter(result, response.headers.get("retry-after"));
       result.evidence.unshift("Server-rendered HTML");
       if (isAmazon(store) || result.evidence.some(line => line.startsWith("Primary seller excluded:"))) return result;
@@ -320,8 +326,55 @@ export class RetailReader implements ShopReader {
     }
   }
 
+  async pickupViaPage(store: Store, product: Product, online: Result, signal: AbortSignal): Promise<BrowserPickupResult | undefined> {
+    const offer = online.pickupKey;
+    if (store.id !== "worten" || this.pickupPageInProgress || (online.seller && fold(online.seller) !== "worten") ||
+        !store.products.some(item => item.url === product.url)) return;
+    this.pickupPageInProgress = true;
+    return this.withProductPage<BrowserPickupResult>(store, product, signal, product.url, async (page, response) => {
+      const source = "Playwright · Ver stock em loja";
+      const html = await page.content();
+      const retryAt = retryAfterAt(await response.headerValue("retry-after"));
+      if ([401, 403, 429].includes(response.status()) || accessChallenge(load(html)) || (!response.ok() && retryAt)) {
+        return { status: "BLOCKED", branches: [], evidence: [source + " · acesso restringido na ficha · HTTP " + response.status()], retryAt };
+      }
+      const identified = response.ok() ? fromHtml(store, product, html, response.status()).pickupKey : undefined;
+      if (!identified || (offer && identified !== offer)) {
+        return { status: "UNKNOWN", branches: [], evidence: [source + " · oferta própria por confirmar no navegador"] };
+      }
+      return { ...(await readWortenPickupButton(page, identified)), offer: identified };
+    }).finally(() => { this.pickupPageInProgress = false; });
+  }
+
   private async render(store: Store, product: Product, signal: AbortSignal, url = product.url): Promise<Result> {
-    const browser = await this.launch();
+    return this.withProductPage(store, product, signal, url, async (page, response) => {
+      if (response.ok()) {
+        await delay(1250, undefined, { signal });
+        await page.evaluate(() => {
+          for (const node of document.querySelectorAll("button, [role='button'], h1")) {
+            if (!node.getClientRects().length || getComputedStyle(node).visibility === "hidden") node.setAttribute("data-monitor-hidden", "");
+          }
+        });
+      }
+      const result = fromHtml(store, product, await page.content(), response.status());
+      if (result.status === "BLOCKED" || response.status() === 503) withRetryAfter(result, await response.headerValue("retry-after"));
+      result.evidence.unshift("Playwright rendered HTML");
+      return result;
+    }).catch(error => {
+      if (error instanceof Error && error.message === "Unexpected browser navigation") return failure("ERROR", error.message);
+      throw error;
+    });
+  }
+
+  private async withProductPage<T>(store: Store, product: Product, signal: AbortSignal, url: string,
+    read: (page: Page, response: PageResponse) => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    let abortLaunch: () => void = () => {};
+    const cancelled = new Promise<never>((_, reject) => {
+      abortLaunch = () => reject(signal.reason);
+      signal.addEventListener("abort", abortLaunch, { once: true });
+    });
+    const browser = await Promise.race([this.launch(), cancelled]).finally(() => signal.removeEventListener("abort", abortLaunch));
     signal.throwIfAborted();
     const context = await browser.newContext({ locale: "pt-PT", serviceWorkers: "block", acceptDownloads: false });
     this.contexts.add(context);
@@ -355,19 +408,8 @@ export class RetailReader implements ShopReader {
       });
       const page = await context.newPage();
       const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 14000 });
-      if (!response || !sameProductUrl(page.url(), product.url)) return failure("ERROR", "Unexpected browser navigation");
-      if (response.ok()) {
-        await delay(1250, undefined, { signal });
-        await page.evaluate(() => {
-          for (const node of document.querySelectorAll("button, [role='button'], h1")) {
-            if (!node.getClientRects().length || getComputedStyle(node).visibility === "hidden") node.setAttribute("data-monitor-hidden", "");
-          }
-        });
-      }
-      const result = fromHtml(store, product, await page.content(), response.status());
-      if (result.status === "BLOCKED" || response.status() === 503) withRetryAfter(result, await response.headerValue("retry-after"));
-      result.evidence.unshift("Playwright rendered HTML");
-      return result;
+      if (!response || !sameProductUrl(page.url(), product.url)) throw new Error("Unexpected browser navigation");
+      return await read(page, response);
     } finally {
       signal.removeEventListener("abort", abort);
       this.contexts.delete(context);
@@ -380,5 +422,39 @@ export class RetailReader implements ShopReader {
     await Promise.allSettled([...this.contexts].map(context => context.close()));
     const browser = await this.browser?.catch(() => undefined);
     await browser?.close();
+  }
+}
+
+export async function readWortenPickupButton(page: Page, offer: string): Promise<PhysicalResult> {
+  const source = "Playwright · Ver stock em loja";
+  const control = page.getByText(/^Ver stock em loja$/i).filter({ visible: true });
+  try {
+    await control.waitFor({ state: "visible", timeout: 1800 });
+    const started = Date.now();
+    const [response] = await Promise.all([
+      page.waitForResponse(response => {
+        const request = response.request();
+        return request.method() === "GET" && ["xhr", "fetch"].includes(request.resourceType()) &&
+          request.timing().startTime >= started && isWortenPickup(new URL(response.url()), offer);
+      }, { timeout: 2200 }),
+      control.click({ timeout: 1800 }),
+    ]);
+    const label = source + " · HTTP " + response.status();
+    const retryAt = retryAfterAt(await response.headerValue("retry-after"));
+    if ([401, 403, 429].includes(response.status()) || (!response.ok() && retryAt)) {
+      return { status: "BLOCKED", branches: [], evidence: [label + " · acesso restringido"], retryAt };
+    }
+    const content = await response.text();
+    if (content.length > 2 * 1024 * 1024) throw new Error("Resposta de lojas demasiado grande");
+    if (accessChallenge(load(content))) return { status: "BLOCKED", branches: [], evidence: [label + " · desafio de acesso"] };
+    if (!response.ok() || !(await response.headerValue("content-type"))?.includes("json")) {
+      return { status: "UNKNOWN", branches: [], evidence: [label + " · resposta inesperada"] };
+    }
+    const branches = parseWortenBranches(content);
+    return { status: "PARTIAL", branches, evidence: [label + " · " + branches.length + " lojas na consulta do navegador"] };
+  } catch {
+    const html = await page.content().catch(() => "");
+    if (accessChallenge(load(html))) return { status: "BLOCKED", branches: [], evidence: [source + " · desafio de acesso"] };
+    return { status: "UNKNOWN", branches: [], evidence: [source + " · botão ou resposta da oferta indisponível"] };
   }
 }

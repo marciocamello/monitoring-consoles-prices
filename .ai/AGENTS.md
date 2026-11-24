@@ -4,7 +4,7 @@
 
 1. Confirma o objetivo da tarefa, o estado do Git e as alterações já feitas no workspace.
 2. Lê [MEMORY.md](MEMORY.md) para saber o que está implementado, quais decisões estão em vigor e de onde vem a evidência.
-3. Localiza a especificação ativa em [specs/](specs/). Para uma mudança de comportamento, escreve critérios verificáveis antes da implementação. Um ajuste pequeno pode usar critérios compactos no próprio registo da tarefa.
+3. Localiza a especificação ativa em [features/](../features/README.md). Para uma mudança de comportamento, escreve critérios verificáveis antes da implementação. Um ajuste pequeno pode usar critérios compactos no próprio registo da tarefa.
 4. Confirma se o utilizador está a executar o monitor. Para reproduções que possam reiniciar o serviço ou alterar o histórico, usa uma porta e uma base SQLite separadas.
 
 ## Limites do projeto

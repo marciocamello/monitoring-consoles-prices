@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import { allProducts, bundles, models, priceCurrency, stores } from "./catalog.js";
+import { bundles, models, priceCurrency, stores } from "./catalog.js";
 import { log, root } from "./config.js";
 import type { Channel, Repository } from "./db.js";
 
@@ -36,14 +36,15 @@ export class Notifications {
     for (;;) {
       const alert = this.db.pending()[0];
       if (!alert) return;
-      const product = allProducts.find(item => item.id === alert.productId);
+      const product = this.db.productInfo(alert.productId);
       const store = stores.find(item => item.id === product?.storeId);
       if (!product || !store || !this.channels().includes(alert.channel)) {
         this.db.delivery(alert, "disabled");
         continue;
       }
       this.db.delivery(alert, "sending");
-      const title = [product.name ?? models[product.model], product.bundle && bundles[product.bundle], store.name].filter(Boolean).join(" · ");
+      const title = [product.name ?? (product.model === "general" ? product.identity?.family : models[product.model]),
+        product.bundle && bundles[product.bundle], store.name].filter(Boolean).join(" · ");
       const price = alert.cents === null ? "" : new Intl.NumberFormat("pt-PT", { style: "currency", currency: priceCurrency(product.market) }).format(alert.cents / 100) + " online · ";
       const text = price + alert.reasons;
       try {
@@ -52,7 +53,7 @@ export class Notifications {
         this.db.delivery(alert, "sent");
         log("info", "alert.sent", { id: alert.id, channel: alert.channel, product: product.id });
       } catch {
-        const issue = alert.channel === "windows" ? "Windows toast failed. Run npm run test:toast." : "Telegram delivery failed. Check bot and chat configuration.";
+        const issue = alert.channel === "windows" ? "Windows toast failed. Run bun run test:toast." : "Telegram delivery failed. Check bot and chat configuration.";
         this.db.delivery(alert, "failed", issue);
         log("error", "alert.failed", { id: alert.id, channel: alert.channel, issue });
       }

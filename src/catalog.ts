@@ -9,14 +9,23 @@ export const bundles = {
   "two-controllers": "2 comandos DualSense",
 } as const;
 export type Bundle = keyof typeof bundles;
+export interface CatalogIdentity {
+  category: string;
+  family: string;
+  brand: string;
+  reference: string;
+  title: string;
+}
 export interface Product {
   id: string;
-  model: Model;
+  model: Model | "general";
   storage: number;
   url: string;
   market?: Market;
   bundle?: Bundle;
   name?: string;
+  identity?: CatalogIdentity;
+  threshold?: number | null;
 }
 export interface Store {
   id: string;
