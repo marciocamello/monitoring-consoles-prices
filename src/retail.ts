@@ -1,10 +1,14 @@
 import { load, type CheerioAPI } from "cheerio";
 import { isAmazon, sameProductUrl, type Product, type Store } from "./catalog.js";
-import { failure, fold, interpret, variant, type Result, type Snapshot } from "./extract.js";
+import { failure, fold, interpret, priceCents, variant, type Result, type Snapshot } from "./extract.js";
 import { chromium, type Browser, type BrowserContext, type Page, type Response as PageResponse } from "playwright";
 import { config, errorText } from "./config.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { wortenOffer } from "./worten.js";
+import { dartyPickup } from "./darty.js";
+import { castroAvailability } from "./castro.js";
 import { isWortenPickup, parseWortenBranches, type BrowserPickupResult, type PhysicalResult } from "./physical.js";
 import { amazonSnapshot } from "./amazon.js";
 import { networkCode, retryAfterAt, temporaryHttpFailure, temporaryNetworkFailure } from "./access.js";
@@ -12,7 +16,7 @@ import { radioCatalogEvidence, radioCatalogLinks, radioCatalogUrl } from "./radi
 
 interface Selectors {
   scope: string;
-  button: string;
+  button?: string;
   current?: string;
   previous?: string;
   seller?: string;
@@ -42,6 +46,13 @@ const profiles: Record<string, Selectors> = {
     unavailable: "[data-testid='product-availability']" },
   continente: { scope: ".product-name-details", button: "button.js-add-to-cart-button",
     current: ".price .sales .value, .pwc-tile--price-primary", previous: ".price .strike-through .value" },
+  darty: { scope: "section[id^='ProductInfo-']", button: "button[name='add'].product-form__submit" },
+  meo: { scope: "article.pp-main", button: ".pp-main-top button, .pp-main-top [role='button']",
+    unavailable: "#stamp-esgotado" },
+  castro: { scope: ".detail-info", current: ".product-opportunity-new-price" },
+  gamingreplay: { scope: ".gr-product-detail__header", current: ".gr-label-new-price",
+    previous: ".gr-label-old-price", unavailable: ".gr-product-availability-wrap .store_stock_feature",
+    button: "#add_to_cart button[name='Submit']" },
   sony: { scope: "section[data-testid]", button: "[data-qa='mfeCtaMain'] button, [data-qa='mfeCtaMain#cta'] [role='button']",
     unavailable: "[data-qa='mfeCtaMain#offer0#finalPrice']", current: "[data-qa='mfeCtaMain#offer0#finalPrice']" },
 };
@@ -70,7 +81,9 @@ function readSnapshot($: CheerioAPI, store: Store): Snapshot {
     const element = find(selector).first();
     return clean(element.attr("content") ?? element.text()) || null;
   };
-  let soldOut = unavailable.test(fold(text(profile?.unavailable) ?? ""));
+  const availabilityLabel = fold(text(profile?.unavailable) ?? "");
+  let soldOut = unavailable.test(availabilityLabel) ||
+    (store.id === "gamingreplay" && availabilityLabel === "indisponivel para encomenda");
   let purchase: Snapshot["purchase"] = null;
   for (const entry of find(profile?.button).toArray()) {
     const element = $(entry);
@@ -78,7 +91,7 @@ function readSnapshot($: CheerioAPI, store: Store): Snapshot {
     const disabled = element.is("[disabled], [aria-disabled='true'], .disabled");
     if (unavailable.test(label)) soldOut = true;
     if (basket.test(label)) {
-      if (!disabled) purchase = "enabled";
+      if (!disabled && (store.id !== "gamingreplay" || /^(?:disponivel para encomenda|em stock)$/.test(availabilityLabel))) purchase = "enabled";
       else if (purchase === null && soldOut) purchase = "disabled";
     }
   }
@@ -96,11 +109,14 @@ function readSnapshot($: CheerioAPI, store: Store): Snapshot {
   const marketSeller = store.id === "worten" ? /^(?:Vendido e enviado por|Vendido por)\s*:\s*(.+)$/i
     .exec(text(".product-price-info__seller") ?? "")?.[1] :
     store.id === "techinn" && scope.length ? clean($("#js-capa_nombre_seller").first().text()) || undefined : undefined;
+  const fullPrice = store.id === "meo" ? clean(find(".product-buy-option").filter((_, option) =>
+    fold(clean($(option).find(".buy-option-description .description-title").text())) === "pronto pagamento")
+    .first().find(".buy-option-price .price").text()) : null;
   return {
     title: $("title").first().text(), heading: clean(heading.text()) || null,
     canonical: $("link[rel='canonical']").first().attr("href") ?? null,
     jsonLd: $("script[type='application/ld+json']").map((_, element) => $(element).text()).get(),
-    purchase, soldOut, seller: text(profile?.seller) ?? marketSeller ?? null, current: text(profile?.current), previous: text(profile?.previous),
+    purchase, soldOut, seller: text(profile?.seller) ?? marketSeller ?? null, current: fullPrice ?? text(profile?.current), previous: text(profile?.previous),
     delivery, scope: scope.length ? profile?.scope ?? null : null,
   };
 }
@@ -123,10 +139,24 @@ type Inspect = (store: Store, product: Product, snapshot: Snapshot, html: string
 export function fromHtml(store: Store, product: Product, html: string, status: number, inspect?: Inspect): Result {
   const $ = load(html);
   const response = "HTTP " + status;
-  if ([401, 403, 429].includes(status) || accessChallenge($)) return failure("BLOCKED", response, "Access denied, challenged or rate limited");
+  if ([401, 403, 429].includes(status) || accessChallenge($) ||
+      (store.id === "meo" && status === 410 && /^access denied!?$/i.test($("body").text().trim()))) {
+    return failure("BLOCKED", response, "Access denied, challenged or rate limited");
+  }
+  if (store.id === "auchan" && $("#maincontent .auc-404error").length) {
+    return failure("LISTING_UNAVAILABLE", response, "Auchan devolveu a página de erro no lugar da ficha");
+  }
   if (status === 404 || (status === 410 && store.id !== "eci")) return failure("LISTING_UNAVAILABLE", response, "Product listing is unavailable");
   if (status !== 200 && !(status === 410 && store.id === "eci")) return failure("ERROR", response, "Unexpected product response");
   const snapshot = isAmazon(store) ? amazonSnapshot($, store) : readSnapshot($, store);
+  if (store.id === "meo" && priceCents(snapshot.current) === null) {
+    return failure("UNKNOWN", response, "MEO · preço a pronto pagamento por confirmar");
+  }
+  const castro = store.id === "castro" ? castroAvailability($, $("h1").first().closest(".detail-info")) : undefined;
+  if (castro?.online !== undefined && snapshot.current) {
+    snapshot.storeOffer = { source: "Castro Electrónica · linha Online", seller: store.name,
+      stock: castro.online, current: snapshot.current, previous: null, delivery: castro.online };
+  }
   if (store.id === "worten") snapshot.storeOffer = wortenOffer($("#__NUXT_DATA__[type='application/json']").text(), product.url);
   // El Corte Inglés returns 410 for some still-rendered PDPs. Require the explicit primary sold-out action.
   if (status === 410 && !snapshot.soldOut) return failure("LISTING_UNAVAILABLE", response, "Retired product without confirmed offer state");
@@ -145,17 +175,46 @@ export function fromHtml(store: Store, product: Product, html: string, status: n
     result.pickupKey = snapshot.storeOffer.offerId;
   }
   if (matches && store.id === "fnac") result.pickupKey = /\/a(\d+)$/.exec(new URL(product.url).pathname)?.[1];
+  if (matches && store.id === "darty" && result.seller) result.storePickup = dartyPickup($);
+  if (matches && castro && result.seller) result.storePickup = castro.physical;
   result.evidence.unshift(response);
   return status === 200 && inspect && !isAmazon(store) ? inspect(store, product, snapshot, html, result) : result;
 }
 
+export const browserUserAgent =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+export const browserHeaders = {
+  accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "accept-language": "pt-PT,pt;q=0.9,en;q=0.8",
+  "user-agent": browserUserAgent,
+} as const;
+
+export function matchesExpectedPage(target: string, expectedUrl: string): boolean {
+  if (!sameProductUrl(target, expectedUrl)) return false;
+  const expected = new URL(expectedUrl);
+  if (!expected.search) return true;
+  const actual = new URL(target).searchParams;
+  for (const [key, value] of expected.searchParams) {
+    if (!actual.getAll(key).includes(value)) return false;
+  }
+  return true;
+}
+
 const dependencies: Record<string, string[]> = {
   techinn: ["cache.tradeinn.com"],
-  worten: ["api.worten.pt", "static.worten.pt", "assets.worten.pt"],
-  eci: ["www.elcorteingles.pt"],
+  worten: ["api.worten.pt", "static.worten.pt", "assets.worten.pt", "cdn.worten.pt"],
+  darty: ["cdn.shopify.com"],
+  tek4life: ["cdn.shopify.com"],
+  eci: ["www.elcorteingles.pt", "cdn.grupoelcorteingles.es"],
   radio: ["lojae-s3-prd-files.radiopopular.pt"],
   pcc: ["cdn.pccomponentes.com", "api.pccomponentes.com"],
-  continente: [],
+  continente: ["www.continente.pt"],
+  meo: ["loja.meo.pt", "cdn.meo.pt"],
+  auchan: ["www.auchan.pt"],
+  castro: ["www.castroelectronica.pt"],
+  gamingreplay: ["www.gamingreplay.com"],
+  youget: ["youget.pt"],
+  fnac: ["www.fnac.pt", "static.fnac-static.com"],
   sony: ["web.np.playstation.com", "static.playstation.com", "gmedia.playstation.com", "direct.playstation.com"],
 };
 
@@ -206,7 +265,7 @@ export class RetailReader implements ShopReader {
         try {
           const response = await fetch(radioCatalogUrl, {
             redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
-            headers: { accept: "text/html", "accept-language": "pt-PT,pt;q=0.9" },
+            headers: browserHeaders,
           });
           const source = "Catálogo oficial Rádio Popular · HTTP " + response.status;
           if (!response.ok) {
@@ -237,8 +296,12 @@ export class RetailReader implements ShopReader {
   private async launch(): Promise<Browser> {
     if (this.closing) throw new Error("Browser is shutting down");
     if (Date.now() < this.browserRetryAt) throw new Error("Chromium startup temporarily paused after a local error");
+    const edgeInstalled = process.platform === "win32" && [process.env["ProgramFiles(x86)"], process.env.ProgramFiles]
+      .some(directory => directory && existsSync(join(directory, "Microsoft", "Edge", "Application", "msedge.exe")));
+    const channel = config.channel ?? (edgeInstalled && !existsSync(chromium.executablePath()) ? "msedge" : undefined);
     this.browser ??= chromium.launch({
-      headless: true, channel: config.channel, timeout: 22000, handleSIGINT: false, handleSIGTERM: false,
+      headless: true, channel, timeout: 22000, handleSIGINT: false, handleSIGTERM: false,
+      args: ["--disable-blink-features=AutomationControlled"],
     }).then(browser => {
       browser.once("disconnected", () => { this.browser = undefined; });
       return browser;
@@ -255,8 +318,9 @@ export class RetailReader implements ShopReader {
     if (url.protocol !== "https:" || url.hostname !== store.host || url.port || url.username || url.password ||
         !store.products.some(item => item.url === product.url)) return failure("ERROR", "Invalid catalog URL");
     try {
+      if (store.id === "meo") return await this.render(store, product, signal);
       const request = (target: URL) => fetch(target, {
-        redirect: "manual", signal, headers: { accept: "text/html", "accept-language": "pt-PT,pt;q=0.9" },
+        redirect: "manual", signal, headers: browserHeaders,
       });
       let response = await request(url);
       let currentUrl = url;
@@ -331,7 +395,7 @@ export class RetailReader implements ShopReader {
     if (store.id !== "worten" || this.pickupPageInProgress || (online.seller && fold(online.seller) !== "worten") ||
         !store.products.some(item => item.url === product.url)) return;
     this.pickupPageInProgress = true;
-    return this.withProductPage<BrowserPickupResult>(store, product, signal, product.url, async (page, response) => {
+    return this.withProductPage<BrowserPickupResult>(store, product.url, signal, product.url, async (page, response) => {
       const source = "Playwright · Ver stock em loja";
       const html = await page.content();
       const retryAt = retryAfterAt(await response.headerValue("retry-after"));
@@ -346,18 +410,25 @@ export class RetailReader implements ShopReader {
     }).finally(() => { this.pickupPageInProgress = false; });
   }
 
-  private async render(store: Store, product: Product, signal: AbortSignal, url = product.url): Promise<Result> {
-    return this.withProductPage(store, product, signal, url, async (page, response) => {
+  async renderedListing(store: Store, expectedUrl: string, signal: AbortSignal, url = expectedUrl) {
+    return this.withProductPage(store, expectedUrl, signal, url, async (page, response) => {
       if (response.ok()) {
-        await delay(1250, undefined, { signal });
+        await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => undefined);
+        await delay(400, undefined, { signal });
         await page.evaluate(() => {
           for (const node of document.querySelectorAll("button, [role='button'], h1")) {
             if (!node.getClientRects().length || getComputedStyle(node).visibility === "hidden") node.setAttribute("data-monitor-hidden", "");
           }
         });
       }
-      const result = fromHtml(store, product, await page.content(), response.status());
-      if (result.status === "BLOCKED" || response.status() === 503) withRetryAfter(result, await response.headerValue("retry-after"));
+      return { html: await page.content(), status: response.status(), retryAfter: await response.headerValue("retry-after") };
+    });
+  }
+
+  private async render(store: Store, product: Product, signal: AbortSignal, url = product.url): Promise<Result> {
+    return this.renderedListing(store, product.url, signal, url).then(({ html, status, retryAfter }) => {
+      const result = fromHtml(store, product, html, status);
+      if (result.status === "BLOCKED" || status === 503) withRetryAfter(result, retryAfter);
       result.evidence.unshift("Playwright rendered HTML");
       return result;
     }).catch(error => {
@@ -366,8 +437,9 @@ export class RetailReader implements ShopReader {
     });
   }
 
-  private async withProductPage<T>(store: Store, product: Product, signal: AbortSignal, url: string,
+  private async withProductPage<T>(store: Store, expectedUrl: string, signal: AbortSignal, url: string,
     read: (page: Page, response: PageResponse) => Promise<T>): Promise<T> {
+    const matchesPage = (target: string) => matchesExpectedPage(target, expectedUrl);
     signal.throwIfAborted();
     let abortLaunch: () => void = () => {};
     const cancelled = new Promise<never>((_, reject) => {
@@ -376,7 +448,10 @@ export class RetailReader implements ShopReader {
     });
     const browser = await Promise.race([this.launch(), cancelled]).finally(() => signal.removeEventListener("abort", abortLaunch));
     signal.throwIfAborted();
-    const context = await browser.newContext({ locale: "pt-PT", serviceWorkers: "block", acceptDownloads: false });
+    const context = await browser.newContext({
+      locale: "pt-PT", timezoneId: "Europe/Lisbon", viewport: { width: 1366, height: 900 },
+      userAgent: browserUserAgent, serviceWorkers: "block", acceptDownloads: false,
+    });
     this.contexts.add(context);
     const abort = () => { void context.close().catch(() => undefined); };
     signal.addEventListener("abort", abort, { once: true });
@@ -388,9 +463,11 @@ export class RetailReader implements ShopReader {
         const req = route.request();
         const target = new URL(req.url());
         const main = req.isNavigationRequest();
+        const method = req.method();
+        const allowPost = !main && method === "POST" && ["xhr", "fetch"].includes(req.resourceType());
         if (target.protocol !== "https:" || target.port || target.username || target.password ||
-            !hosts.has(target.hostname) || !["GET", "HEAD"].includes(req.method()) ||
-            (main && !sameProductUrl(target.href, product.url)) ||
+            !hosts.has(target.hostname) || (!["GET", "HEAD"].includes(method) && !allowPost) ||
+            (main && !matchesPage(target.href)) ||
             ["image", "media", "font", "manifest"].includes(req.resourceType())) {
           await route.abort();
           return;
@@ -398,17 +475,21 @@ export class RetailReader implements ShopReader {
         try {
           const upstream = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 10000 });
           try {
-            // Never let the browser follow an unreviewed redirect, including redirects of subresources.
             if (upstream.status() >= 300 && upstream.status() < 400) {
-              await route.fulfill({ status: 502, headers: { "content-type": "text/html" },
-                body: "<title>Redirect blocked</title>" });
+              const location = upstream.headers()["location"];
+              const redirectTarget = location ? URL.parse(location, target.href) : undefined;
+              const safeRedirect = redirectTarget && redirectTarget.protocol === "https:" && !redirectTarget.port &&
+                !redirectTarget.username && !redirectTarget.password && hosts.has(redirectTarget.hostname) &&
+                (!main || matchesPage(redirectTarget.href));
+              if (safeRedirect) await route.fulfill({ response: upstream });
+              else await route.fulfill({ status: 502, headers: { "content-type": "text/html" }, body: "<title>Redirect blocked</title>" });
             } else await route.fulfill({ response: upstream });
           } finally { await upstream.dispose(); }
         } catch { await route.abort().catch(() => undefined); }
       });
       const page = await context.newPage();
-      const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 14000 });
-      if (!response || !sameProductUrl(page.url(), product.url)) throw new Error("Unexpected browser navigation");
+      const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15000 });
+      if (!response || !matchesPage(page.url())) throw new Error("Unexpected browser navigation");
       return await read(page, response);
     } finally {
       signal.removeEventListener("abort", abort);

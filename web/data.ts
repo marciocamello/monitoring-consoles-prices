@@ -19,7 +19,7 @@ const alert = z.object({
   state: z.string(), channel: z.string(), error: optionalText, cents: optionalNumber,
 });
 const snapshot = z.object({
-  dashboardRevision: z.string(), csrf: z.string(), telegramConfigured: z.boolean(),
+  dashboardRevision: z.string(), csrf: z.string(), extensionToken: z.string().optional(), telegramConfigured: z.boolean(), googleSearchConfigured: z.boolean().default(false),
   monitor: z.object({ busy: z.array(z.string()), queued: z.array(z.string()), stopping: z.boolean() }),
   products: z.array(product), alerts: z.array(alert),
   stores: z.array(z.object({ id: z.string(), name: z.string(), enabled: z.number(), minutes: z.number(),
@@ -34,7 +34,13 @@ const snapshot = z.object({
   ai: z.object({ provider: z.enum(["off", "ollama", "lmstudio"]), model: z.string(), autoApply: z.boolean(), status: z.string() }),
   listings: z.array(z.object({ id: z.string(), storeId: z.string(), category: z.string(), family: z.string(),
     model: z.string(), reference: z.string(), title: z.string(), threshold: optionalNumber, active: z.number(),
-    referenceVerified: z.number(), familyId: z.number(), variantId: z.number() })),
+    url: z.string(), brand: z.string().default(""), referenceVerified: z.number(), familyId: z.number(), variantId: z.number(),
+    watchId: z.string().nullable().optional() })),
+  watches: z.array(z.object({ id: z.string(), category: z.string(), family: z.string(), brand: z.string(), reference: z.string(),
+    active: z.number(), threshold: z.number().nullable() })).default([]),
+  watchSearches: z.array(z.object({ watchId: z.string(), storeId: z.string(), checkedAt: z.number(), state: z.string(),
+    detail: z.string().nullable(), candidates: z.string() })).default([]),
+  watchCandidates: z.array(z.object({ watchId: z.string(), storeId: z.string(), url: z.string(), title: z.string() })).default([]),
   rules: z.array(z.object({ id: z.number(), productId: z.string(), status: z.string(), note: z.string() })),
 });
 const historyResult = z.object({ rows: z.array(observation.extend({ id: z.number() })) });

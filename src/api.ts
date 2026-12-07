@@ -10,7 +10,7 @@ import type { Notifications } from "./notify.js";
 import { radioCatalogUrl } from "./radio.js";
 import { checkInput, historyInput, preferencesInput, storeInput } from "./api-schemas.js";
 import { campaignInput, campaignState } from "./campaign.js";
-import { listingInput, listingSettingsInput, previewInput, searchInput, type Discovery } from "./discovery.js";
+import { extensionObserveInput, extensionPreviewInput, listingEditInput, listingInput, listingSettingsInput, previewInput, searchInput, watchCandidateInput, watchInput, type Discovery } from "./discovery.js";
 import { aiSettings, type LocalAi } from "./local-ai.js";
 
 export const localOrigin = "http://127.0.0.1:" + config.port;
@@ -24,7 +24,26 @@ const securityHeaders = {
   "Cross-Origin-Resource-Policy": "same-origin",
   "X-Frame-Options": "DENY",
 };
-const json = (status: number, value: unknown) => Response.json(value, { status, headers: securityHeaders });
+const json = (status: number, value: unknown, extraHeaders?: Record<string, string>) =>
+  Response.json(value, { status, headers: { ...securityHeaders, ...extraHeaders } });
+
+function extensionOrigin(from: string | null): string | null {
+  return from && /^(?:chrome|moz)-extension:\/\/[a-z0-9-]+$/i.test(from) ? from : null;
+}
+
+function extensionCors(origin: string): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "content-type, x-extension-token",
+    Vary: "Origin",
+  };
+}
+
+function validSecret(candidate: string | null, expected: string): boolean {
+  return Boolean(candidate && /^[0-9a-f]{64}$/.test(candidate) &&
+    timingSafeEqual(Buffer.from(candidate), Buffer.from(expected)));
+}
 
 function privateAddress(ip: string): boolean {
   return isIP(ip) === 4 && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip);
@@ -41,7 +60,7 @@ function ownOrigin(request: Request, ip: string): string | null {
 export function serverFor(db: Repository, monitor: Monitor, notify: Notifications, stop: () => void, discovery: Discovery, ai: LocalAi) {
   const token = randomBytes(32).toString("hex");
   let timer: ReturnType<typeof setTimeout> | undefined;
-  function snapshot() {
+  function snapshot(includeSecrets = true) {
     const campaign = campaignState(db.campaign());
     return { ...db.summary(campaign.active), campaign, ai: ai.state(), rules: db.rules().slice(0, 30),
       dashboardRevision: statSync(join(ui, "index.html")).mtimeMs.toString(),
@@ -50,13 +69,14 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
       productBundles: Object.fromEntries(allProducts.flatMap(product => product.bundle ? [[product.id, bundles[product.bundle]]] : [])),
       productNames: Object.fromEntries(allProducts.flatMap(product => product.name ? [[product.id, product.name]] : [])),
       markets: Object.fromEntries(stores.map(store => [store.id, { code: store.market, currency: priceCurrency(store.market) }])),
-      catalogLinks: { radio: radioCatalogUrl }, csrf: token };
+      catalogLinks: { radio: radioCatalogUrl }, googleSearchConfigured: discovery.googleConfigured,
+      ...(includeSecrets ? { csrf: token, extensionToken: db.extensionToken() } : {}) };
   }
 
   const server = Bun.serve({
     hostname: config.lan ? "0.0.0.0" : "127.0.0.1",
     port: config.port,
-    maxRequestBodySize: 8192,
+    maxRequestBodySize: 3 * 1024 * 1024,
     development: false,
     websocket: {
       idleTimeout: 60,
@@ -73,11 +93,53 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
         const ip = runtime.requestIP(request)?.address ?? "";
         const origin = ownOrigin(request, ip);
         const from = request.headers.get("origin");
+        const url = new URL(request.url);
+        const path = url.pathname;
+        const loopback = ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+        const extOrigin = extensionOrigin(from);
+        if (path.startsWith("/api/extension/") && path !== "/api/extension/token/rotate") {
+          if (!loopback || (from !== null && !extOrigin)) return json(403, { error: "Origem de extensão não permitida" });
+          const cors = extOrigin ? extensionCors(extOrigin) : undefined;
+          if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...securityHeaders, ...cors } });
+          if (!validSecret(request.headers.get("x-extension-token"), db.extensionToken())) {
+            return json(403, { error: "Token da extensão inválido" }, cors);
+          }
+          if (path === "/api/extension/state" && request.method === "GET") return json(200, snapshot(false), cors);
+          if (request.method !== "POST") return json(405, { error: "Método não permitido" }, cors);
+          if (request.headers.get("content-type")?.split(";")[0] !== "application/json") {
+            return json(400, { error: "Esperado application/json" }, cors);
+          }
+          const payload: unknown = await request.json().catch(() => null);
+          try {
+            if (path === "/api/extension/preview") {
+              return json(200, discovery.previewHtml(extensionPreviewInput.parse(payload)), cors);
+            }
+            if (path === "/api/extension/add") {
+              const input = listingInput.parse(payload);
+              const id = discovery.add(input.token, input.threshold, input.watchId);
+              publish();
+              return json(201, { id, scheduled: monitor.manual() }, cors);
+            }
+            if (path === "/api/extension/observe") {
+              const result = discovery.observeHtml(extensionObserveInput.parse(payload), () => notify.channels());
+              if (result.matched) {
+                await notify.flush();
+                publish();
+              }
+              return json(200, result, cors);
+            }
+            if (path === "/api/extension/check") {
+              const input = checkInput.safeParse(payload ?? {});
+              return input.success ? json(202, { accepted: monitor.manual(input.data.store) }, cors) : json(400, { error: "Loja inválida" }, cors);
+            }
+            return json(404, { error: "Rota desconhecida" }, cors);
+          } catch (error) {
+            return json(400, { error: errorText(error) }, cors);
+          }
+        }
         if (!origin || (from && origin !== from) || request.headers.get("sec-fetch-site") === "cross-site") {
           return json(403, { error: "Origem não permitida" });
         }
-        const url = new URL(request.url);
-        const path = url.pathname;
         if (path === "/api/live" && request.method === "GET") {
           if (from !== origin || !runtime.upgrade(request, { data: undefined })) return json(403, { error: "WebSocket não autorizado" });
           return;
@@ -96,10 +158,16 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
         }
         if (request.method !== "POST") return json(405, { error: "Método não permitido" });
         const candidate = request.headers.get("x-monitor-token");
-        if (from !== origin || !candidate || !/^[0-9a-f]{64}$/.test(candidate) ||
-          !timingSafeEqual(Buffer.from(candidate), Buffer.from(token))) return json(403, { error: "Pedido não autorizado" });
+        if (from !== origin || !validSecret(candidate, token)) return json(403, { error: "Pedido não autorizado" });
         if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return json(400, { error: "Esperado application/json" });
-        const payload: unknown = await request.json().catch(() => null);
+        const rawBody = await request.text().catch(() => "");
+        if (Buffer.byteLength(rawBody) > 8192) return json(413, { error: "Pedido demasiado grande" });
+        const payload: unknown = (() => { try { return JSON.parse(rawBody); } catch { return null; } })();
+        if (path === "/api/extension/token/rotate") {
+          const next = db.rotateExtensionToken();
+          publish();
+          return json(200, { extensionToken: next });
+        }
         if (path === "/api/campaign") {
           const input = campaignInput.safeParse(payload);
           if (!input.success) return json(400, { error: "Define um período válido ou deixa ambas as datas vazias." });
@@ -120,19 +188,37 @@ export function serverFor(db: Repository, monitor: Monitor, notify: Notification
           publish();
           return ready ? json(200, ai.state()) : json(503, { error: "O modelo não respondeu. Confirma o servidor, o modelo e se há uma inferência em curso." });
         }
-        if (path === "/api/catalog/search" || path === "/api/catalog/preview" || path === "/api/catalog/add" || path === "/api/catalog/settings") {
+        if (path === "/api/catalog/search" || path === "/api/catalog/preview" || path === "/api/catalog/add" ||
+          path === "/api/catalog/edit" || path === "/api/catalog/settings" || path === "/api/catalog/watch" ||
+          path === "/api/catalog/watch/candidate") {
           try {
             if (path === "/api/catalog/search") {
               const input = searchInput.parse(payload);
-              return json(200, await discovery.search(input.query, input.external));
+              return json(200, await discovery.search(input.query, input.external, input.google));
             }
             if (path === "/api/catalog/preview") return json(200, await discovery.preview(previewInput.parse(payload)));
+            if (path === "/api/catalog/watch/candidate") {
+              discovery.saveCandidate(watchCandidateInput.parse(payload));
+              return json(201, { saved: true });
+            }
+            if (path === "/api/catalog/edit") {
+              await discovery.edit(listingEditInput.parse(payload));
+              return json(200, { updated: true });
+            }
+            if (path === "/api/catalog/watch") {
+              const { id, threshold, ...details } = watchInput.parse(payload);
+              if (id && !db.updateWatch(id, details)) return json(404, { error: "Produto desconhecido." });
+              const watchId = id ?? db.addWatch(details, threshold);
+              return json(id ? 200 : 201, { id: watchId, scheduled: monitor.manual() });
+            }
             if (path === "/api/catalog/add") {
               const input = listingInput.parse(payload);
-              return json(201, { id: discovery.add(input.token, input.threshold) });
+              const id = discovery.add(input.token, input.threshold, input.watchId);
+              return json(201, { id, scheduled: monitor.manual() });
             }
             const input = listingSettingsInput.parse(payload);
-            return db.listingSettings(input.id, input.active, input.threshold) ? json(200, { updated: true }) : json(404, { error: "Anúncio desconhecido." });
+            return db.watchSettings(input.id, input.active, input.threshold) || db.listingSettings(input.id, input.active, input.threshold)
+              ? json(200, { updated: true }) : json(404, { error: "Produto desconhecido." });
           } catch (error) {
             return json(400, { error: errorText(error) });
           } finally { publish(); }

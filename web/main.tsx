@@ -7,7 +7,7 @@ import { branchesOf, distanceKm, mapProduct, productName, readLocal, request, ti
   type Coordinates, type Product } from "./data.js";
 import { LocationPicker, StockMap, type MapFocus } from "./map.js";
 import { Settings } from "./settings.js";
-import { Catalog } from "./catalog.js";
+import { Catalog, WatchSearches } from "./catalog.js";
 import { Modal } from "./ui/dialog.js";
 import { Button, Icon, TabsContent, TabsList, TabsRoot, TabsTrigger } from "./ui/form.js";
 import "./theme.css";
@@ -37,7 +37,7 @@ function App() {
   const [mapSelection, setMapSelection] = useLocal("map-product", "");
   const [coordinateDraft, setCoordinateDraft] = useLocal<[string, string]>("coordinate-draft", ["", ""]);
   const [modal, setModal] = useState<"filters" | "settings" | "map" | "history" | "catalog" | "stores" | "product">();
-  const [detail, setDetail] = useState<{ key: string; tab: DetailTab }>();
+  const [detail, setDetail] = useState<{ key: string; tab: DetailTab; allDistances: boolean }>();
   const [modalOpen, setModalOpen] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const [focus, setFocus] = useState<MapFocus | null>(null);
@@ -68,7 +68,7 @@ function App() {
     try {
       const { accepted } = await request<{ accepted: number }>("/api/check", state.csrf, store ? { store } : {});
       if (accepted) setScanStart(state);
-      setMessage(accepted ? "Verificação agendada." : "As lojas estão em pausa, na fila ou em verificação.");
+      setMessage(accepted ? "Verificação agendada." : "Nenhuma nova verificação foi agendada. Consulta o estado em Lojas.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "Falha ao agendar."); }
     finally { setSending(false); }
   }
@@ -99,7 +99,10 @@ function App() {
   }
   const modalProps = { open: modalOpen, close: () => setModalOpen(false), restoreFocus: () => opener.current?.focus() };
   function openHistory(item: Product) { setHistory(item); openModal("history"); }
-  function openProduct(key: string, tab: DetailTab) { setDetail({ key, tab }); openModal("product"); }
+  function openProduct(key: string, tab: DetailTab, allDistances = false) {
+    setDetail({ key, tab, allDistances });
+    openModal("product");
+  }
   const showMap = (selected?: MapFocus) => { setFocus(selected ?? null); openModal("map"); };
   const busy = sending || (!!scanStart && scanStart === state) || Boolean(state && (state.monitor.busy.length || state.monitor.queued.length));
   const monitorStatus = !connected ? (state ? "Sem ligação ao monitor" : "A ligar…") :
@@ -121,12 +124,12 @@ function App() {
     state?.pickupRetailers.includes(item.storeId));
   const options = new Map(state ? physical.map(item => [mapProduct(state, item), productName(state, item)]) : []);
   const activeRadius = location ? radius : "";
-  const stock = state ? physical.flatMap(item => branchesOf(item.physicalBranches).filter(visibleBranch).map(branch => ({
+  const allStock = state ? physical.flatMap(item => branchesOf(item.physicalBranches).filter(visibleBranch).map(branch => ({
     branch, item, product: productName(state, item),
     km: location && branch.coordinates ? distanceKm(location, branch.coordinates) : null,
-  }))).filter(entry => !activeRadius || entry.km !== null && entry.km <= Number(activeRadius))
-    .sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity)) : [];
-  const onMap = state ? stock.filter(entry => focus?.products
+  }))).sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity)) : [];
+  const stock = activeRadius ? allStock.filter(entry => entry.km !== null && entry.km <= Number(activeRadius)) : allStock;
+  const onMap = state ? (focus?.allDistances ? allStock : stock).filter(entry => focus?.products
     ? focus.products.includes(entry.item.id) : !options.has(mapSelection) || mapProduct(state, entry.item) === mapSelection) : [];
   const latest = Math.max(0, ...online.map(item => item.at ?? 0));
   const onlineIds = new Set(online.map(item => item.id));
@@ -135,6 +138,8 @@ function App() {
   const groups = state ? productGroups(state, chosen, models)
     .filter(group => !dealIds || group.items.some(item => dealIds.has(item.id))) : [];
   const openGroup = detail && groups.find(group => group.key === detail.key);
+  const detailIds = new Set(openGroup?.items.map(item => item.id));
+  const detailOffers = (detail?.allDistances ? allStock : stock).filter(offer => detailIds.has(offer.item.id));
   const pulse = !connected ? "pm-pulse pm-pulse--off" : busy ? "pm-pulse pm-pulse--busy" : "pm-pulse";
 
   return <>
@@ -169,7 +174,8 @@ function App() {
             <Button variant="outline" onClick={() => showMap()}><Icon name="map" />Mapa geral</Button></div>
           <div className="stack g-4">
             <PhysicalNotice state={state} items={physical} />
-            <ProductCards state={state} groups={groups} online={onlineIds} physical={physicalIds} stock={stock} located={Boolean(location)}
+            <ProductCards state={state} groups={groups} online={onlineIds} physical={physicalIds}
+              stock={stock} allStock={allStock} radius={activeRadius} located={Boolean(location)}
               open={openProduct} showMap={showMap} />
           </div>
         </section>
@@ -254,19 +260,27 @@ function App() {
     {state && modal === "stores" && <Modal title="Lojas e produtos online" {...modalProps} wide>
       <Retailers state={state} items={online} connected={connected && !sending} scan={id => void scan(id)} history={openHistory} />
     </Modal>}
-    {state && modal === "product" && openGroup && <Modal title={openGroup.title} {...modalProps} wide>
-      <TabsRoot value={detail!.tab} onValueChange={tab => setDetail({ key: openGroup.key, tab: tab as DetailTab })} className="stack g-4">
+    {state && modal === "product" && openGroup && detail && <Modal title={openGroup.title} {...modalProps} wide>
+      <TabsRoot value={detail.tab} onValueChange={tab => setDetail({ ...detail, tab: tab as DetailTab })} className="stack g-4">
         <TabsList aria-label="Stock do produto">
           <TabsTrigger value="online">Online ({openGroup.items.filter(item => onlineIds.has(item.id)).length} lojas)</TabsTrigger>
-          <TabsTrigger value="physical">Lojas físicas ({groupBranches(openGroup, stock).length})</TabsTrigger>
+          <TabsTrigger value="physical">Lojas físicas ({groupBranches(openGroup, allStock).length})</TabsTrigger>
         </TabsList>
-        <TabsContent value="online"><OnlineOffers state={state} items={openGroup.items.filter(item => onlineIds.has(item.id))} history={openHistory} /></TabsContent>
+        <TabsContent value="online"><OnlineOffers state={state} items={openGroup.items.filter(item => onlineIds.has(item.id))} history={openHistory} />
+          {state.watches.some(watch => watch.id === openGroup.key) && <WatchSearches state={state} id={openGroup.key} />}</TabsContent>
         <TabsContent value="physical" className="stack g-4">
-          {groupBranches(openGroup, stock).some(offer => offer.branch.coordinates) && <div><Button variant="outline" size="sm"
-            onClick={() => showMap({ products: openGroup.items.map(item => item.id) })}><Icon name="map" />Ver no mapa</Button></div>}
+          <div className="map-toolbar">
+            {activeRadius && (detail.allDistances || detailOffers.length > 0) &&
+              <Button variant="ghost" size="sm" onClick={() => setDetail({ ...detail, allDistances: !detail.allDistances })}>
+                {detail.allDistances ? "Limitar a " + activeRadius + " km" : "Mostrar todas as distâncias"}
+              </Button>}
+            {detailOffers.some(offer => offer.branch.coordinates) && <Button variant="outline" size="sm"
+              onClick={() => showMap({ products: [...detailIds], allDistances: detail.allDistances })}><Icon name="map" />Ver no mapa</Button>}
+          </div>
           <PhysicalStock state={state} items={openGroup.items.filter(item => physicalIds.has(item.id))}
-            offers={stock.filter(offer => openGroup.items.includes(offer.item))} radius={activeRadius} showMap={showMap}
-            history={openHistory} clearRadius={() => setRadius("")} />
+            offers={detailOffers} radius={detail.allDistances ? "" : activeRadius}
+            showMap={selected => showMap({ ...selected, products: [...detailIds], allDistances: detail.allDistances })}
+            history={openHistory} clearRadius={() => setDetail({ ...detail, allDistances: true })} />
         </TabsContent>
       </TabsRoot>
     </Modal>}

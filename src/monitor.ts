@@ -23,7 +23,8 @@ export class Monitor {
     private readonly wait: (ms: number, signal?: AbortSignal) => Promise<unknown> =
       (ms, signal) => delay(ms, undefined, { signal }),
     private readonly shopTimeout: (storeId: string) => number = () => 120000,
-    private readonly pickup: typeof checkPhysical = checkPhysical) {}
+    private readonly pickup: typeof checkPhysical = checkPhysical,
+    private readonly discover?: (store: Store, signal: AbortSignal) => Promise<Product[]>) {}
 
   state() {
     return { busy: [...this.running.keys()], queued: [...this.queued.keys()], stopping: this.shutdown.signal.aborted };
@@ -59,15 +60,21 @@ export class Monitor {
   async lookup<T>(store: Store, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const group = requestGroup(store);
     if (this.shutdown.signal.aborted || this.lookups.has(group) ||
-        stores.some(entry => requestGroup(entry) === group && (this.running.has(entry.id) || this.queued.has(entry.id)))) {
-      throw new Error("A loja já tem uma consulta em curso ou na fila.");
+        stores.some(entry => requestGroup(entry) === group && this.running.has(entry.id))) {
+      throw new Error("Já está a decorrer uma consulta à loja. Tenta novamente quando terminar.");
     }
     const settings = this.db.shops().find(row => row.id === store.id);
     const now = Date.now();
-    if ((settings?.retryAt ?? 0) > now) throw new Error("A loja está em pausa.");
-    if (now - (this.lastLookup.get(group) ?? 0) < 2000) throw new Error("Aguarda dois segundos entre consultas à mesma loja.");
-    this.lastLookup.set(group, now);
-    const task = Promise.resolve().then(() => action(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeout)])));
+    if (settings?.retryAt && settings.retryAt > now) {
+      throw new Error("A loja pediu para aguardar até " + new Date(settings.retryAt).toLocaleString("pt-PT") + " (Retry-After).");
+    }
+    const task = Promise.resolve().then(async () => {
+      const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.timeout)]);
+      const spacing = (this.lastLookup.get(group) ?? 0) + 2000 - Date.now();
+      if (spacing > 0) await this.wait(spacing, signal);
+      this.lastLookup.set(group, Date.now());
+      return action(signal);
+    });
     this.lookups.set(group, task);
     try { return await task; }
     finally { this.lookups.delete(group); this.drain(); }
@@ -101,17 +108,33 @@ export class Monitor {
     const signal = this.shutdown.signal;
     const deadline = Date.now() + this.shopTimeout(store.id);
     let restriction: string | undefined;
+    let pickupRestricted = false;
     const retries = { remaining: 1 };
     const pickupViaPage = this.reader.pickupViaPage?.bind(this.reader);
+    if (this.discover) {
+      try {
+        const discoveryBudget = Math.min(this.timeout, store.id === "meo" || store.id === "worten" ? 25000 : 15000);
+        const discovered = await this.discover(store, AbortSignal.any([signal, AbortSignal.timeout(discoveryBudget)]));
+        if (discovered.length) store = { ...store, products: [...store.products, ...discovered] };
+      } catch (error) {
+        if (!signal.aborted) log("warn", "store.discovery_incomplete", { store: store.id, error: errorText(error) });
+        const retryAt = this.db.shops().find(row => row.id === store.id)?.retryAt;
+        if (retryAt && retryAt > Date.now()) restriction = "pesquisa no catálogo";
+      }
+    }
     for (const product of store.products) {
       if (signal.aborted || !this.db.shops().find(row => row.id === store.id)?.enabled) return;
       const result = restriction
-        ? failure("BLOCKED", "Skipped after retailer access pause on " + restriction + " during this store scan")
+        ? failure("UNKNOWN", "Ficha não consultada nesta ronda após restrição de acesso em " + restriction)
         : Date.now() >= deadline ? failure("ERROR", "Store scan time budget exhausted") : await this.verify(store, product, deadline, retries);
       if (signal.aborted) return;
       const pickupSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.min(this.timeout, deadline - Date.now())))]);
+      const pickupRetryAt = Number(this.db.setting("pickup-source-retry:" + store.id));
       const physical: PhysicalResult | undefined = !supportsPickup(store.id) ? undefined :
-        restriction || result.retryAt ? { status: "BLOCKED" as const, branches: [], evidence: ["Consulta física suspensa após restrição de acesso nesta ronda"] } :
+        restriction || result.retryAt || pickupRestricted || pickupRetryAt > Date.now()
+          ? { status: "UNKNOWN" as const, branches: [], evidence: [pickupRetryAt > Date.now()
+              ? "A fonte de stock físico pediu nova tentativa após " + new Date(pickupRetryAt).toISOString()
+              : "Stock físico não consultado após restrição de acesso nesta ronda"] } :
         await this.pickup(store.id, result, pickupSignal, {
           regionalPause: {
             read: region => this.db.setting("pickup-retry:" + store.id + ":" + region),
@@ -121,15 +144,19 @@ export class Monitor {
         });
       if (signal.aborted) return;
       const at = Date.now();
-      if (!restriction && (result.status === "BLOCKED" || result.retryAt || physical?.status === "BLOCKED" ||
-          physical?.retryAt || physical?.evidence.some(line => /acesso restringido|desafio de acesso/.test(line)))) {
+      if (!restriction && (result.status === "BLOCKED" || result.retryAt)) {
         restriction = product.id;
-        const retryAt = this.db.pause(store.id, at, Math.max(result.retryAt ?? 0, physical?.retryAt ?? 0));
-        log("warn", "store.paused", { store: store.id, product: product.id, resumeAt: new Date(retryAt).toISOString() });
+        if (result.retryAt) this.db.retryAfter(store.id, result.retryAt);
+        log("warn", "store.access_restricted", { store: store.id, product: product.id, retryAt: result.retryAt });
+      }
+      if (physical?.retryAt) this.db.saveSetting("pickup-source-retry:" + store.id, physical.retryAt);
+      if (physical?.status === "BLOCKED" || physical?.retryAt ||
+          physical?.evidence.some(line => /acesso restringido|desafio de acesso/.test(line))) {
+        pickupRestricted = true;
       }
       this.db.record(product, result, at, this.channels(), physical);
       this.changed();
-      const { pickupKey: _pickupKey, ...online } = result;
+      const { pickupKey: _pickupKey, storePickup: _storePickup, ...online } = result;
       log("info", "product.checked", { store: store.id, product: product.id, url: product.url, ...online,
         physical: physical && {
           status: physical.status, total: physical.branches.length,
@@ -162,7 +189,10 @@ export class Monitor {
     }
     const baseline = this.db.confirmed(product.id);
     if (result.status !== "IN_STOCK" || (baseline?.status === "IN_STOCK" && baseline.cents === result.cents) || signal.aborted) return result;
-    if (Date.now() + 1700 >= deadline) return failure("UNKNOWN", "Store scan time budget exhausted before confirmation", ...result.evidence);
+    if (Date.now() + 1700 >= deadline) {
+      return { ...failure("UNKNOWN", "Store scan time budget exhausted before confirmation", ...result.evidence),
+        storePickup: result.storePickup };
+    }
     await this.wait(1700, signal);
     const confirmation = await this.attempt(store, product, deadline);
     if (confirmation.status === "IN_STOCK" && confirmation.cents === result.cents && confirmation.seller === result.seller) {
@@ -176,6 +206,7 @@ export class Monitor {
     const unknown = failure("UNKNOWN", "Positive observation changed during confirmation",
       ...result.evidence, "Second observation: " + confirmation.status, ...confirmation.evidence);
     if (result.pickupKey === confirmation.pickupKey) unknown.pickupKey = confirmation.pickupKey;
+    unknown.storePickup = confirmation.storePickup;
     return unknown;
   }
   async idle(): Promise<void> {

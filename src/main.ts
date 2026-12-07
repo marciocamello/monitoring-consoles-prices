@@ -44,7 +44,8 @@ async function main(): Promise<void> {
   const reader = new RetailReader(repairs.inspect.bind(repairs));
   const notify = new Notifications(db, telegram);
   const monitor = new Monitor(db, reader, () => notify.channels(), () => notify.flush(), config.concurrency, config.timeout,
-    undefined, id => storeTimeouts.get(id) ?? 120000);
+    undefined, id => storeTimeouts.get(id) ?? 120000, undefined, (store, signal) => discovery.discoverForStore(store, signal));
+  const discovery: Discovery = new Discovery(db, monitor, ai, undefined, undefined, reader.renderedListing.bind(reader));
   let server: ReturnType<typeof serverFor>;
   let shuttingDown: Promise<void> | undefined;
   const requestShutdown = () => { void shutdown().catch(fatal); };
@@ -71,7 +72,7 @@ async function main(): Promise<void> {
     return shuttingDown;
   }
   try {
-    server = serverFor(db, monitor, notify, requestShutdown, new Discovery(db, monitor, ai), ai);
+    server = serverFor(db, monitor, notify, requestShutdown, discovery, ai);
   } catch (error) {
     db.close();
     if (process.connected) process.disconnect?.();

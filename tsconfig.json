@@ -5,5 +5,5 @@
     "noUnusedParameters": true, "outDir": "dist", "rootDir": ".",
     "skipLibCheck": true, "jsx": "react-jsx", "noEmit": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "web/**/*.ts", "web/**/*.tsx", "scripts/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "web/**/*.ts", "web/**/*.tsx", "extension/**/*.ts", "extension/**/*.tsx", "scripts/*.ts"]
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { allProducts, international, models, priceCurrency, stores, type CatalogIdentity, type Model, type Product, type Store } from "./catalog.js";
 import { campaignInput, defaultCampaign } from "./campaign.js";
@@ -5,6 +6,8 @@ import type { Result, Status } from "./extract.js";
 import { isBuyable, type Branch, type PhysicalResult } from "./physical.js";
 
 export type Channel = "windows" | "telegram";
+export type WatchDetails = Pick<CatalogIdentity, "category" | "family" | "brand" | "reference">;
+export type WatchCandidate = { url: string; title: string };
 export interface StoreSettings {
   id: string;
   name: string;
@@ -12,7 +15,6 @@ export interface StoreSettings {
   minutes: number;
   lastFinished: number | null;
   retryAt: number | null;
-  blockStreak: number;
 }
 interface Baseline { status: Status; cents: number | null }
 export interface Alert {
@@ -69,6 +71,14 @@ export class Repository {
         CREATE TABLE IF NOT EXISTS catalog_families (id INTEGER PRIMARY KEY, category TEXT NOT NULL, brand TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(category,brand,name));
         CREATE TABLE IF NOT EXISTS catalog_variants (id INTEGER PRIMARY KEY, familyId INTEGER NOT NULL REFERENCES catalog_families(id), reference TEXT NOT NULL, UNIQUE(familyId,reference));
         CREATE TABLE IF NOT EXISTS catalog_listings (productId TEXT PRIMARY KEY REFERENCES products(id), variantId INTEGER NOT NULL REFERENCES catalog_variants(id), title TEXT NOT NULL, threshold INTEGER, active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS catalog_watches (id TEXT PRIMARY KEY, category TEXT NOT NULL, family TEXT NOT NULL,
+          brand TEXT NOT NULL, reference TEXT NOT NULL, threshold INTEGER, active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS catalog_watch_searches (watchId TEXT NOT NULL REFERENCES catalog_watches(id),
+          storeId TEXT NOT NULL REFERENCES stores(id), checkedAt INTEGER NOT NULL, state TEXT NOT NULL,
+          detail TEXT, candidates TEXT NOT NULL, PRIMARY KEY(watchId,storeId));
+        CREATE TABLE IF NOT EXISTS catalog_watch_candidates (watchId TEXT NOT NULL REFERENCES catalog_watches(id),
+          storeId TEXT NOT NULL REFERENCES stores(id), url TEXT NOT NULL, title TEXT NOT NULL,
+          PRIMARY KEY(watchId,url));
         CREATE TABLE IF NOT EXISTS extraction_rules (
           id INTEGER PRIMARY KEY, productId TEXT NOT NULL REFERENCES products(id), rule TEXT NOT NULL, status TEXT NOT NULL,
           seenAt INTEGER NOT NULL, priorId INTEGER REFERENCES extraction_rules(id), note TEXT NOT NULL
@@ -78,10 +88,18 @@ export class Repository {
       if (!this.db.prepare("PRAGMA table_info(catalog_listings)").all().some(column => column.name === "referenceVerified")) {
         this.db.exec("ALTER TABLE catalog_listings ADD COLUMN referenceVerified INTEGER NOT NULL DEFAULT 0");
       }
+      if (!this.db.prepare("PRAGMA table_info(catalog_listings)").all().some(column => column.name === "watchId")) {
+        this.db.exec("ALTER TABLE catalog_listings ADD COLUMN watchId TEXT REFERENCES catalog_watches(id)");
+        for (const item of this.listings().filter(row => row.model === "general")) {
+          const id = "watch-" + (item.referenceVerified ? item.variantId : item.id);
+          this.insertWatch(id, { ...item, reference: item.referenceVerified ? item.reference : "" }, item.threshold, Boolean(item.active));
+          this.db.prepare("UPDATE catalog_listings SET watchId=? WHERE productId=?").run(id, item.id);
+        }
+      }
       const storeColumns = this.db.prepare("PRAGMA table_info(stores)").all();
       if (!storeColumns.some(column => column.name === "retryAt")) this.db.exec("ALTER TABLE stores ADD COLUMN retryAt INTEGER");
-      if (!storeColumns.some(column => column.name === "blockStreak")) {
-        this.db.exec("ALTER TABLE stores ADD COLUMN blockStreak INTEGER NOT NULL DEFAULT 0");
+      if (storeColumns.some(column => column.name === "blockStreak")) {
+        this.db.exec("UPDATE stores SET retryAt=NULL, blockStreak=0 WHERE blockStreak>0");
       }
       if (!this.db.prepare("PRAGMA table_info(checks)").all().some(column => column.name === "deliveryPortugal")) {
         this.db.exec("ALTER TABLE checks ADD COLUMN deliveryPortugal INTEGER");
@@ -89,6 +107,15 @@ export class Repository {
       if (!this.db.prepare("PRAGMA table_info(alerts)").all().some(column => column.name === "cents")) {
         this.db.exec("ALTER TABLE alerts ADD COLUMN cents INTEGER");
         this.db.exec("UPDATE alerts SET cents=(SELECT cents FROM checks WHERE checks.id=alerts.checkId)");
+      }
+      const existingPrefs = this.preferences();
+      for (const model of modelIds) {
+        this.insertWatch(model, {
+          category: "Consolas",
+          family: models[model],
+          brand: model.startsWith("xbox") ? "Microsoft" : "Sony",
+          reference: "",
+        }, existingPrefs.thresholds[model], true);
       }
       for (const store of stores) {
         insertStore.run(store.id, store.name);
@@ -99,7 +126,10 @@ export class Repository {
           this.linkListing(product.id, {
             category: "Consolas", brand: product.model.startsWith("xbox") ? "Microsoft" : "Sony", family,
             reference: [product.model, product.storage, product.bundle].filter(Boolean).join("-"), title: family,
-          }, null);
+          }, priceCurrency(store.market) === "EUR" ? existingPrefs.thresholds[product.model as Model] : null);
+          this.db.prepare(`UPDATE catalog_listings SET watchId=?, active=(SELECT active FROM catalog_watches WHERE id=?),
+            threshold=CASE WHEN ?='EUR' THEN COALESCE(threshold, (SELECT threshold FROM catalog_watches WHERE id=?)) ELSE threshold END
+            WHERE productId=? AND watchId IS NULL`).run(product.model, product.model, priceCurrency(store.market), product.model, product.id);
         }
       }
       const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
@@ -127,6 +157,16 @@ export class Repository {
   saveSetting(key: string, value: unknown): void {
     this.db.prepare("INSERT INTO preferences VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, JSON.stringify(value));
   }
+  extensionToken(): string {
+    const existing = this.setting("extension-token");
+    if (typeof existing === "string" && /^[0-9a-f]{64}$/.test(existing)) return existing;
+    return this.rotateExtensionToken();
+  }
+  rotateExtensionToken(): string {
+    const token = randomBytes(32).toString("hex");
+    this.saveSetting("extension-token", token);
+    return token;
+  }
   campaign() {
     const result = campaignInput.safeParse(this.setting("campaign"));
     return result.success ? result.data : defaultCampaign;
@@ -134,15 +174,15 @@ export class Repository {
   listings(storeId?: string) {
     return this.db.prepare(`
       SELECT p.id, p.storeId, p.url, p.model, f.category, f.name AS family, f.brand, v.reference, l.title,
-        l.threshold, l.active, l.referenceVerified, f.id AS familyId, v.id AS variantId
+        l.threshold, l.active, l.referenceVerified, l.watchId, f.id AS familyId, v.id AS variantId
       FROM catalog_listings l JOIN products p ON p.id=l.productId JOIN catalog_variants v ON v.id=l.variantId
       JOIN catalog_families f ON f.id=v.familyId WHERE (? IS NULL OR p.storeId=?) ORDER BY p.rowid
     `).all(storeId ?? null, storeId ?? null) as unknown as (CatalogIdentity & {
       id: string; storeId: string; url: string; model: string; threshold: number | null; active: number;
-      referenceVerified: number; familyId: number; variantId: number;
+      referenceVerified: number; watchId: string | null; familyId: number; variantId: number;
     })[];
   }
-  addListing(store: Store, url: string, identity: CatalogIdentity, threshold: number | null, referenceVerified = false): string {
+  addListing(store: Store, url: string, identity: CatalogIdentity, threshold: number | null, referenceVerified = false, watchId?: string): string {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT id FROM products WHERE storeId=? AND url=?").get(store.id, url);
       if (existing) throw new Error("Este anúncio já está no catálogo.");
@@ -150,24 +190,114 @@ export class Repository {
       this.db.prepare("INSERT INTO products (id,storeId,model,storage,url) VALUES (?,?,'general',0,?)").run(id, store.id, url);
       this.linkListing(id, identity, threshold);
       if (referenceVerified) this.db.prepare("UPDATE catalog_listings SET referenceVerified=1 WHERE productId=?").run(id);
+      const variantId = this.variantFor(identity);
+      const parent = watchId ?? "watch-" + (referenceVerified ? variantId : id);
+      if (!watchId) this.insertWatch(parent, { ...identity, reference: referenceVerified ? identity.reference : "" }, threshold);
+      this.db.prepare("UPDATE catalog_listings SET watchId=?, active=(SELECT active FROM catalog_watches WHERE id=?) WHERE productId=?")
+        .run(parent, parent, id);
       this.db.prepare("UPDATE stores SET lastFinished=NULL WHERE id=?").run(store.id);
       return id;
     });
   }
-  private linkListing(id: string, identity: CatalogIdentity, threshold: number | null) {
+
+  private insertWatch(id: string, item: WatchDetails, threshold: number | null, active = true): void {
+    this.db.prepare("INSERT OR IGNORE INTO catalog_watches (id,category,family,brand,reference,threshold,active) VALUES (?,?,?,?,?,?,?)")
+      .run(id, item.category, item.family, item.brand, item.reference, threshold, Number(active));
+  }
+  addWatch(item: WatchDetails, threshold: number | null): string {
+    const id = "watch-" + crypto.randomUUID();
+    this.insertWatch(id, item, threshold);
+    return id;
+  }
+  watches() {
+    return this.db.prepare("SELECT * FROM catalog_watches ORDER BY rowid").all() as unknown as
+      (WatchDetails & { id: string; active: number; threshold: number | null })[];
+  }
+  updateWatch(id: string, item: WatchDetails): boolean {
+    return this.transaction(() => {
+      const existing = this.watches().find(row => row.id === id);
+      if (!existing) return false;
+      this.db.prepare("UPDATE catalog_watches SET category=?,family=?,brand=?,reference=? WHERE id=?")
+        .run(item.category, item.family, item.brand, item.reference, id);
+      if (existing.family !== item.family || existing.brand !== item.brand || existing.reference !== item.reference) {
+        this.db.prepare("DELETE FROM catalog_watch_searches WHERE watchId=?").run(id);
+      }
+      return true;
+    });
+  }
+  watchSettings(id: string, active: boolean, threshold: number | null): boolean {
+    return this.transaction(() => {
+      const result = this.db.prepare("UPDATE catalog_watches SET active=?,threshold=? WHERE id=?").run(Number(active), threshold, id);
+      if (!result.changes) return false;
+      this.db.prepare(`UPDATE catalog_listings SET active=?, threshold=CASE WHEN productId IN
+        (SELECT id FROM products WHERE storeId='amazon-us') THEN threshold ELSE ? END WHERE watchId=?`)
+        .run(Number(active), threshold, id);
+      if (modelIds.includes(id as Model)) {
+        this.db.prepare("INSERT INTO preferences VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run(id, String(threshold));
+      }
+      return true;
+    });
+  }
+  recordWatchSearch(watchId: string, storeId: string, state: string, detail: string | null, candidates: WatchCandidate[]): void {
+    this.db.prepare(`INSERT INTO catalog_watch_searches VALUES (?,?,?,?,?,?) ON CONFLICT(watchId,storeId) DO UPDATE SET
+      checkedAt=excluded.checkedAt,state=excluded.state,detail=excluded.detail,candidates=excluded.candidates`)
+      .run(watchId, storeId, Date.now(), state, detail, JSON.stringify(candidates));
+  }
+  watchSearches() {
+    return this.db.prepare("SELECT * FROM catalog_watch_searches ORDER BY checkedAt DESC").all() as unknown as
+      { watchId: string; storeId: string; checkedAt: number; state: string; detail: string | null; candidates: string }[];
+  }
+  saveWatchCandidate(watchId: string, storeId: string, candidate: WatchCandidate): void {
+    this.db.prepare(`INSERT INTO catalog_watch_candidates VALUES (?,?,?,?) ON CONFLICT(watchId,url) DO UPDATE SET
+      title=excluded.title`).run(watchId, storeId, candidate.url, candidate.title);
+  }
+  watchCandidates() {
+    return this.db.prepare("SELECT * FROM catalog_watch_candidates ORDER BY rowid").all() as unknown as
+      (WatchCandidate & { watchId: string; storeId: string })[];
+  }
+  private variantFor(identity: CatalogIdentity): number {
     this.db.prepare("INSERT OR IGNORE INTO catalog_families (category,brand,name) VALUES (?,?,?)").run(identity.category, identity.brand, identity.family);
     const family = this.db.prepare("SELECT id FROM catalog_families WHERE category=? AND brand=? AND name=?").get(identity.category, identity.brand, identity.family)!;
     this.db.prepare("INSERT OR IGNORE INTO catalog_variants (familyId,reference) VALUES (?,?)").run(Number(family.id), identity.reference);
     const variant = this.db.prepare("SELECT id FROM catalog_variants WHERE familyId=? AND reference=?").get(Number(family.id), identity.reference)!;
+    return Number(variant.id);
+  }
+  private linkListing(id: string, identity: CatalogIdentity, threshold: number | null) {
     this.db.prepare("INSERT OR IGNORE INTO catalog_listings (productId,variantId,title,threshold) VALUES (?,?,?,?)")
-      .run(id, Number(variant.id), identity.title, threshold);
+      .run(id, this.variantFor(identity), identity.title, threshold);
+  }
+  editListing(id: string, identity: CatalogIdentity, referenceVerified: boolean): void {
+    this.transaction(() => {
+      const anchor = this.listings().find(row => row.id === id && row.model === "general");
+      if (!anchor) throw new Error("Produto desconhecido.");
+      const variantId = this.variantFor(identity);
+      if (anchor.referenceVerified && referenceVerified && anchor.reference === identity.reference && anchor.brand === identity.brand) {
+        this.db.prepare("UPDATE catalog_listings SET variantId=? WHERE variantId=? AND referenceVerified=1").run(variantId, anchor.variantId);
+      }
+      this.db.prepare("UPDATE catalog_listings SET variantId=?, title=?, referenceVerified=? WHERE productId=?")
+        .run(variantId, identity.title, Number(referenceVerified), id);
+    });
   }
   listingSettings(id: string, active: boolean, threshold: number | null): boolean {
-    return Number(this.db.prepare("UPDATE catalog_listings SET active=?, threshold=? WHERE productId IN (SELECT id FROM products WHERE id=? AND model='general')")
-      .run(Number(active), threshold, id).changes) > 0;
+    const saved = this.listings().filter(row => row.model === "general");
+    const anchor = saved.find(row => row.id === id);
+    if (!anchor) return false;
+    this.transaction(() => {
+      const update = this.db.prepare("UPDATE catalog_listings SET active=?, threshold=? WHERE productId=?");
+      const currencies = new Map(stores.map(store => [store.id, priceCurrency(store.market)]));
+      for (const row of saved) {
+        if (row.id !== id && (!anchor.referenceVerified || !row.referenceVerified || row.variantId !== anchor.variantId)) continue;
+        const sameCurrency = currencies.get(row.storeId) === currencies.get(anchor.storeId);
+        update.run(Number(active), sameCurrency ? threshold : row.threshold, row.id);
+      }
+    });
+    return true;
   }
   productsFor(store: Store): Product[] {
-    return [...store.products, ...this.listings(store.id).filter(row => row.active && row.model === "general").map(row => ({
+    const inactive = new Set(this.listings(store.id).filter(row => !row.active && row.model !== "general").map(row => row.id));
+    return [...store.products.filter(product => !inactive.has(product.id)),
+      ...this.listings(store.id).filter(row => row.active && row.model === "general").map(row => ({
       id: row.id, url: row.url, model: "general" as const, storage: 0, market: store.market,
       identity: row, name: row.title, threshold: row.threshold,
     }))];
@@ -209,15 +339,10 @@ export class Repository {
   }
   finished(id: string, at: number, restricted = false): void {
     if (restricted) this.db.prepare("UPDATE stores SET lastFinished=? WHERE id=?").run(at, id);
-    else this.db.prepare("UPDATE stores SET lastFinished=?, retryAt=NULL, blockStreak=0 WHERE id=?").run(at, id);
+    else this.db.prepare("UPDATE stores SET lastFinished=?, retryAt=NULL WHERE id=?").run(at, id);
   }
-  pause(id: string, at: number, requestedAt?: number): number {
-    const previous = this.db.prepare("SELECT blockStreak FROM stores WHERE id=?").get(id)?.blockStreak;
-    const streak = Math.min(Number(previous ?? 0) + 1, 6);
-    const backoff = Math.min(24, 2 ** (streak - 1)) * 3600000;
-    const retryAt = Math.max(at + backoff, requestedAt ?? 0);
-    this.db.prepare("UPDATE stores SET retryAt=?, blockStreak=? WHERE id=?").run(retryAt, streak, id);
-    return retryAt;
+  retryAfter(id: string, at: number): void {
+    this.db.prepare("UPDATE stores SET retryAt=MAX(COALESCE(retryAt, 0), ?) WHERE id=?").run(at, id);
   }
   preferences(): Preferences {
     const values = new Map(this.db.prepare("SELECT key,value FROM preferences").all().map(x => [String(x.key), String(x.value)]));
@@ -232,7 +357,13 @@ export class Repository {
     const save = this.db.prepare("INSERT INTO preferences VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     this.transaction(() => {
       for (const key of ["notifications", "windows", "telegram"] as const) save.run(key, String(prefs[key]));
-      for (const model of modelIds) save.run(model, String(prefs.thresholds[model]));
+      for (const model of modelIds) {
+        save.run(model, String(prefs.thresholds[model]));
+        this.db.prepare("UPDATE catalog_watches SET threshold=? WHERE id=?").run(prefs.thresholds[model], model);
+        this.db.prepare(`UPDATE catalog_listings SET threshold=CASE WHEN productId IN
+          (SELECT id FROM products WHERE storeId='amazon-us') THEN threshold ELSE ? END WHERE watchId=?`)
+          .run(prefs.thresholds[model], model);
+      }
     });
   }
   confirmed(productId: string): Baseline | undefined {
@@ -255,10 +386,10 @@ export class Repository {
       if (!channels.length) return;
       const reasons = [];
       if (result.cents && ["IN_STOCK", "OUT_OF_STOCK"].includes(result.status) && (!foreign || delivery === 1)) {
-        const listing = product.model === "general" ? this.db.prepare("SELECT active,threshold FROM catalog_listings WHERE productId=?").get(product.id) : undefined;
+        const listing = this.db.prepare("SELECT active,threshold FROM catalog_listings WHERE productId=?").get(product.id);
         if (listing?.active === 0) return;
         const threshold = product.model === "general" ? typeof listing?.threshold === "number" ? listing.threshold : null :
-          priceCurrency(product.market) === "EUR" ? this.preferences().thresholds[product.model] : null;
+          priceCurrency(product.market) === "EUR" ? (typeof listing?.threshold === "number" ? listing.threshold : this.preferences().thresholds[product.model]) : null;
         if (result.status === "IN_STOCK" && previous?.status === "OUT_OF_STOCK") reasons.push("Disponível novamente online");
         if (typeof oldPrice === "number" && result.cents < oldPrice) reasons.push("Preço baixou");
         if (result.status === "IN_STOCK" && threshold !== null && result.cents <= threshold &&
@@ -312,7 +443,8 @@ export class Repository {
       ORDER BY s.rowid,p.rowid
     `).all(Number(campaignActive), now - 30 * 86400000).filter(product => product.model === "general" || allProducts.some(active => active.id === product.id));
     const alerts = this.db.prepare("SELECT a.id,a.reasons,c.at,a.cents,c.productId,d.channel,d.state,d.error FROM alerts a JOIN checks c ON a.checkId=c.id JOIN deliveries d ON a.id=d.alertId ORDER BY a.id DESC LIMIT 100").all();
-    return { products, alerts, stores: this.shops(), preferences: this.preferences(), listings: this.listings() };
+    return { products, alerts, stores: this.shops(), preferences: this.preferences(), listings: this.listings(),
+      watches: this.watches(), watchSearches: this.watchSearches(), watchCandidates: this.watchCandidates() };
   }
   history(productId: string, before: number) {
     return this.db.prepare("SELECT c.*, x.previousStatus,x.previousPrice, pc.status AS physicalStatus, pc.branches AS physicalBranches, pc.evidence AS physicalEvidence FROM checks c LEFT JOIN changes x ON x.checkId=c.id LEFT JOIN physical_checks pc ON pc.checkId=c.id WHERE c.productId=? AND c.id<? ORDER BY c.id DESC LIMIT 100").all(productId, before);

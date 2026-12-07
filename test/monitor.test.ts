@@ -136,6 +136,19 @@ test("Worten native availability follows the exact product, selected offer and s
   assert.equal(result.cents, 49999);
   assert.equal(result.previousCents, 54999);
   assert.ok(result.evidence.includes("SKU-linked online stock overrides conflicting JSON-LD"));
+
+  const title = "Bundle Portátil Lenovo 512 GB + Rato";
+  const legacy: Product = { ...digital, model: "general", identity: {
+    title, family: title, brand: "Lenovo", category: "Portáteis", reference: "7918505",
+  } };
+  const document = snapshot({ heading: title, storeOffer: { ...storeOffer, stock: true, delivery: true },
+    jsonLd: [JSON.stringify({ "@type": "Product", url: legacy.url, name: title, mpn: "83QS0001PT" })] });
+  const recovered = interpret(worten, legacy, document);
+  assert.equal(recovered.status, "IN_STOCK");
+  assert.equal(recovered.cents, 49999);
+  assert.equal(recovered.referenceVerified, undefined);
+  assert.equal(interpret(worten, { ...legacy, identity: { ...legacy.identity!, reference: "83QS0002PT" } }, document).status, "UNKNOWN");
+  assert.equal(interpret(worten, legacy, { ...document, storeOffer: undefined }).status, "UNKNOWN");
 });
 
 const observation = (status: Result["status"], cents: number | null): Result => ({
@@ -222,7 +235,7 @@ test("Amazon markets are visited sequentially even with concurrent store scans e
   } finally { release(); await monitor.stop(); db.close(); }
 });
 
-test("manual and automatic checks both respect the retailer access pause", async () => {
+test("manual and automatic checks both respect the retailer's explicit Retry-After", async () => {
   const db = new Repository(":memory:");
   const store = stores.find(shop => shop.id === "radio")!;
   for (const shop of stores) db.shopSettings(shop.id, shop.id === store.id, 60);
@@ -281,6 +294,81 @@ test("a Worten regional 502 pauses only that region and preserves stock in the r
   } finally { await monitor.stop(); db.close(); }
 });
 
+test("Portuguese retailer sources separate cash prices, order-only locations and unavailable listings", async () => {
+  const meo = stores.find(shop => shop.id === "meo")!;
+  const digital = meo.products[0]!;
+  const option = (name: string, amount: string) => `<div class="product-buy-option">
+    <div class="buy-option-description"><h3 class="description-title">${name}</h3></div>
+    <div class="buy-option-price"><span class="price">${amount}</span></div></div>`;
+  const meoPage = (cash: string) => `<article class="pp-main"><section class="pp-main-top">
+    <h1>Sony PS5 Slim Edição Digital 825GB</h1>${option("Prestações", "€11,67")}
+    ${cash}<button>Adicionar ao Carrinho</button></section></article>`;
+  const cash = fromHtml(meo, digital, meoPage(option("Pronto pagamento", "€599,99")), 200);
+  assert.equal(cash.status, "IN_STOCK");
+  assert.equal(cash.cents, 59999);
+  assert.equal(fromHtml(meo, digital, meoPage(""), 200).status, "UNKNOWN");
+  assert.equal(fromHtml(meo, digital, "Access Denied!", 410).status, "BLOCKED");
+
+  const castro = stores.find(shop => shop.id === "castro")!;
+  const location = (name: string, status: string, text: string) => `<div class="product-availability-location ${status}">
+    <span class="product-stock-store">${name}:</span><div class="product-availability-right">${text}</div></div>`;
+  const result = fromHtml(castro, castro.products[0]!, `<div class="detail-info">
+    <h1>Consola PLAYSTATION PS5 Slim 1TB (Edição Standard) - SONY</h1>
+    <span class="product-opportunity-new-price">649,90 €</span>
+    ${location("Online", "product-stock-on", "Disponivel")}
+    ${location("Mozelos", "product-stock-enc", "Disponível por Encomenda")}
+    ${location("Porto", "product-stock-on", "Disponível")}</div>`, 200);
+  assert.equal(result.status, "IN_STOCK");
+  const pickup = await checkPhysical(castro.id, result, new AbortController().signal);
+  assert.deepEqual(pickup.branches.map(branch => branch.status), ["NONE", "AVAILABLE"]);
+  const auchan = stores.find(shop => shop.id === "auchan")!;
+  assert.equal(fromHtml(auchan, auchan.products[0]!,
+    '<main id="maincontent"><div class="auc-404error"><h1>Vamos tentar de novo?</h1></div></main>', 200).status,
+  "LISTING_UNAVAILABLE");
+});
+
+test("Darty reads stock per branch from the exact product modal and excludes the online warehouse", async () => {
+  const store = stores.find(shop => shop.id === "darty")!;
+  const product = store.products.find(item => item.model === "digital")!;
+  const title = "Consola PlayStation®5 - Slim Digital - 825GB - 2025";
+  const canonical = product.url.replace(/%[\da-f]{2}/g, part => part.toUpperCase());
+  const productData = {
+    "@type": "Product", name: title, url: canonical,
+    offers: { "@type": "Offer", price: "599.99", priceCurrency: "EUR",
+      availability: "https://schema.org/OutOfStock", url: canonical + "?variant=12" },
+  };
+  const html = `<link rel="canonical" href="${canonical}">
+    <section id="ProductInfo-main"><h1>${title}</h1>
+    <button name="add" class="product-form__submit" disabled>Esgotado</button>
+    <div class="scx-store-pickup-info--wrapper"><scx-modal-opener data-modal-id="store-modal-12"></scx-modal-opener></div></section>
+    <scx-modal id="store-modal-12"><darty-store-renderer data-target-id="store-modal-12" data-online-wh="33"
+    data-stock='{"gid://shopify/Location/11":true,"gid://shopify/Location/22":false,"gid://shopify/Location/33":true}'></darty-store-renderer></scx-modal>
+    <scx-modal id="store-modal-22"><darty-store-renderer data-target-id="store-modal-22"
+    data-stock='{"gid://shopify/Location/11":false}'></darty-store-renderer></scx-modal>
+    <script type="application/ld+json">${JSON.stringify(productData)}</script>
+    <script>
+      const store_metafields = {};
+      stores["11"] = {
+        address: \`Rua Casal do Canas 5<br>2790-204 Carnaxide\`,
+        name: "Alfragide",
+      }
+      stores["22"] = {
+        name: "Aveiro",
+      }
+    </script>`;
+  const online = fromHtml(store, product, html, 200);
+  assert.equal(online.status, "OUT_OF_STOCK");
+  assert.equal(online.cents, 59999);
+  const physical = await checkPhysical(store.id, online, new AbortController().signal);
+  assert.equal(physical.status, "OK");
+  assert.deepEqual(physical.branches.map(branch => [branch.name, branch.status]), [
+    ["Darty Alfragide", "AVAILABLE"], ["Darty Aveiro", "NONE"],
+  ]);
+  assert.equal(physical.branches[0]?.address, "Rua Casal do Canas 5, 2790-204 Carnaxide");
+  const wrongVariant = fromHtml(store, product, html.replace("825GB", "1TB"), 200);
+  assert.equal(wrongVariant.storePickup, undefined);
+});
+
 test("Worten uses browser evidence for the exact offer and keeps regional checks independent", async () => {
   const offer = "11111111-1111-1111-1111-111111111111";
   const endpoint = "https://www.worten.pt/worten-api/offers/get-offer-stock";
@@ -290,12 +378,13 @@ test("Worten uses browser evidence for the exact offer and keeps regional checks
   assert.equal(isWortenPickup(new URL(endpoint + "?offerId=other"), offer), false);
   const online = { ...observation("OUT_OF_STOCK", null), pickupKey: offer };
   const signal = new AbortController().signal;
-  const blocked = await checkPhysical("worten", online, signal, {
+  const withoutOffer = { ...online, pickupKey: undefined };
+  const blocked = await checkPhysical("worten", withoutOffer, signal, {
     browser: async () => ({ status: "BLOCKED", branches: [], evidence: ["Playwright · desafio de acesso"] }),
     transport: async () => { throw new Error("Regional transport should not run after a browser block"); },
   });
   assert.equal(blocked.status, "BLOCKED");
-  const merged = await checkPhysical("worten", { ...online, pickupKey: undefined }, signal, {
+  const merged = await checkPhysical("worten", withoutOffer, signal, {
     browser: async () => ({ status: "PARTIAL", offer, branches: [{ id: "39.4", name: "Loja A", status: "LOW" }],
       evidence: ["Playwright · Ver stock em loja"] }),
     transport: async url => {
@@ -310,14 +399,28 @@ test("Worten uses browser evidence for the exact offer and keeps regional checks
   assert.equal(merged.branches.filter(branch => branch.status === "AVAILABLE").length, 2);
   assert.ok(merged.evidence.some(line => line.includes("estado divergente")));
   const cancelled = new AbortController();
-  const pending = await checkPhysical("worten", online, cancelled.signal, {
+  const pending = await checkPhysical("worten", withoutOffer, cancelled.signal, {
     browser: () => {
       queueMicrotask(() => cancelled.abort(new Error("browser deadline test")));
       return new Promise(() => {});
     },
   });
-  assert.equal(pending.status, "ERROR");
+  assert.equal(pending.status, "UNKNOWN");
   assert.match(pending.evidence[0] ?? "", /browser deadline test/);
+  let browserOpened = false;
+  const direct = await checkPhysical("worten", online, signal, {
+    browser: async () => {
+      browserOpened = true;
+      return { status: "BLOCKED", branches: [], evidence: ["HTTP 403"] };
+    },
+    transport: async url => {
+      const id = new URL(url).searchParams.get("latitude");
+      return Response.json({ code: "FOUND", entries: [{ status: "AVAILABLE", store: { id, name: id } }] });
+    },
+  });
+  assert.equal(browserOpened, false);
+  assert.equal(direct.status, "OK");
+  assert.equal(direct.branches.length, 3);
 });
 
 test("SQLite restores last attempt, prices and alerts without sending the same event twice", () => {
@@ -334,7 +437,8 @@ test("SQLite restores last attempt, prices and alerts without sending the same e
     assert.match(alert.reasons, /Disponível novamente.*Preço baixou.*Dentro do preço máximo/);
     assert.equal(db.pending().length, 1);
     db.delivery(alert, "sending");
-    const pauseUntil = db.pause(worten.id, Date.now(), Date.now() + 7200000);
+    const pauseUntil = Date.now() + 7200000;
+    db.retryAfter(worten.id, pauseUntil);
     db.close();
     db = new Repository(path);
     db.recoverDeliveries();
@@ -507,6 +611,10 @@ test("a block stops further requests to that retailer and a failed confirmation 
     await monitor.idle();
     assert.equal(count, 2);
     assert.equal(db.history(digital.id, 9999)[0]?.status, "BLOCKED");
+    assert.equal(db.shops().find(shop => shop.id === worten.id)?.retryAt, null);
+    assert.equal(monitor.manual(worten.id), 1);
+    await monitor.idle();
+    assert.equal(count, 3);
     assert.equal(db.confirmed(digital.id)?.status, "OUT_OF_STOCK");
     assert.equal(db.pending().length, 0);
   } finally { await monitor.stop(); db.close(); }

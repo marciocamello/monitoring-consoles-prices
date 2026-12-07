@@ -1,4 +1,5 @@
 import { international, isAmazon, priceCurrency, sameProductUrl, type Bundle, type Model, type Product, type Store } from "./catalog.js";
+import type { PhysicalResult } from "./physical.js";
 
 export type Status = "IN_STOCK" | "OUT_OF_STOCK" | "UNKNOWN" | "BLOCKED" | "LISTING_UNAVAILABLE" | "ERROR";
 export interface Result {
@@ -6,6 +7,7 @@ export interface Result {
   retryable?: boolean;
   deliveryPortugal?: boolean | null;
   pickupKey?: string;
+  storePickup?: PhysicalResult;
   referenceVerified?: boolean;
   status: Status;
   cents: number | null;
@@ -112,6 +114,26 @@ function country(value: unknown): string | null {
   return string(value) ?? string(object(value)?.name);
 }
 const local = (value: string) => /^(pt|prt|portugal)$/i.test(value.trim());
+function productReferences(item: RecordValue): string[] {
+  const mpn = string(item.mpn);
+  const identifiers = ["gtin", "gtin8", "gtin12", "gtin13", "gtin14"].flatMap(key => {
+    const value = item[key];
+    const code = string(value) ?? (typeof value === "number" && Number.isSafeInteger(value) ? String(value) : "");
+    return /^(?:\d{8}|\d{12,14})$/.test(code) ? [code] : [];
+  });
+  return mpn ? [mpn, ...identifiers] : identifiers;
+}
+
+export function primaryCatalogReference(scripts: string[], url: string, canonical: string | undefined, heading: string): string | undefined {
+  if (canonical && !sameProductUrl(canonical, url)) return;
+  const products = documents(scripts).filter(item => hasType(item, "Product") &&
+    fold(string(item.name) ?? "") === fold(heading) && (!item.itemCondition || term(item.itemCondition) === "NewCondition"));
+  const tied = products.filter(item => [item.url, item["@id"]].some(value => typeof value === "string" && sameProductUrl(value, url)));
+  const matches = tied.length ? tied : canonical ? products.filter(item => !item.url && !item["@id"]) : [];
+  const references = [...new Set(matches.flatMap(item => productReferences(item).slice(0, 1)))];
+  return references.length === 1 ? references[0] : undefined;
+}
+
 const directSeller = (value: string, store: Store) => {
   const seller = fold(value).replace(/[.]/g, "");
   if (isAmazon(store)) return ["amazon", store.host.replace(/^www\.|\./g, ""), "amazoneusarl",
@@ -120,6 +142,7 @@ const directSeller = (value: string, store: Store) => {
     "tradeinn retail services, sl"].includes(seller);
   if (store.id === "pcc") return seller === "pccomponentes" || seller === "pccomponentes portugal";
   if (store.id === "fnac") return ["fnac", "fnacpt", "fnac portugal"].includes(seller);
+  if (store.id === "darty") return ["darty", "darty portugal"].includes(seller);
   return seller === fold(store.name);
 };
 
@@ -189,6 +212,11 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
   }
   const seller = snap.seller ?? native?.seller ?? null;
   if (seller && !directSeller(seller, store)) return failure("UNKNOWN", ...evidence, "Primary seller excluded: " + seller);
+  const expectedReference = product.identity?.reference;
+  const retailSku = store.id === "worten" && native?.offerId && directSeller(native.seller, store)
+    ? /-(\d+)\/?$/.exec(new URL(product.url).pathname)?.[1] : undefined;
+  const usingRetailSku = Boolean(retailSku && expectedReference === retailSku);
+  if (usingRetailSku) evidence.push("Catalog reference is the Worten SKU for this listing");
   const accepted = [];
   let listed = 0;
   let referenceVerified = false;
@@ -196,11 +224,13 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
     const itemTitle = string(item.name);
     if (item.itemCondition && term(item.itemCondition) !== "NewCondition") continue;
     if (!matchesIdentity(itemTitle)) continue;
-    const mpn = string(item.mpn);
-    if (mpn && product.identity && fold(mpn) !== fold(product.identity.reference)) {
+    const references = productReferences(item);
+    if (usingRetailSku) continue;
+    if (references.length && expectedReference && !references.some(value => fold(value) === fold(expectedReference))) {
       return failure("UNKNOWN", ...evidence, "Manufacturer reference conflicts with the tracked variant");
     }
-    if (mpn && product.identity && tied.includes(item)) referenceVerified = true;
+    if (references.length && expectedReference && (tied.includes(item) || snap.canonical && matches.length === 1 &&
+      sameProductUrl(snap.canonical, product.url))) referenceVerified = true;
     const offers = list(item.offers).flatMap(value => {
       const offer = resolve(value);
       if (!offer) return [];
@@ -216,7 +246,7 @@ export function interpret(store: Store, product: Product, snap: Snapshot): Resul
         const offeredTitle = string(offered.name);
         const offeredMpn = string(offered.mpn);
         if (offeredUrl && !belongs(offeredUrl) ||
-            offeredMpn && product.identity && fold(offeredMpn) !== fold(product.identity.reference) ||
+            offeredMpn && expectedReference && fold(offeredMpn) !== fold(expectedReference) ||
             offeredTitle && !matchesIdentity(offeredTitle)) continue;
       }
       if (offer.itemCondition && term(offer.itemCondition) !== "NewCondition") continue;

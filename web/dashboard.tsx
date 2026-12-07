@@ -3,6 +3,7 @@ import { branchesOf, branchLabels, distanceText, getHistory, money, parseJson, p
   time, visibleBranch, type HistoryRow, type Product, type Snapshot, type Store } from "./data.js";
 import { osmLink, type BranchOffer, type MapFocus } from "./map.js";
 import { Button, Icon } from "./ui/form.js";
+import { watchAlternatives } from "./catalog.js";
 
 const external = { target: "_blank", rel: "noopener noreferrer" } as const;
 
@@ -24,7 +25,8 @@ function isDeliverable(state: Snapshot, item: Product) {
 }
 function dealLabel(state: Snapshot, item: Product): string | null {
   if (item.cents === null) return null;
-  const limit = state.preferences.thresholds[item.model];
+  const listing = state.listings.find(row => row.id === item.id);
+  const limit = listing?.threshold ?? state.preferences.thresholds[item.model];
   const currency = state.markets[item.storeId]?.currency;
   if (state.campaign.active && item.campaignMinimum !== null && item.cents < item.campaignMinimum) return "Abaixo do mínimo de 30 dias";
   if (item.previousCents !== null && item.previousCents > item.cents) return "−" + money(item.previousCents - item.cents, currency);
@@ -37,15 +39,20 @@ export type DetailTab = "online" | "physical";
 
 export function productGroups(state: Snapshot, items: Product[], models: string[]): ProductGroup[] {
   const families = new Map(state.listings.map(listing => [listing.id, listing]));
+  const watches = new Map(state.watches.map(watch => [watch.id, watch]));
   const groups = new Map<string, ProductGroup>();
   for (const item of items) {
     const listing = families.get(item.id);
     if (item.model !== "general" && models.length && !models.includes(item.model)) continue;
-    const key = item.model === "general" ? listing?.referenceVerified ? "variant-" + listing.variantId : item.id : item.model;
+    const key = item.model === "general" ? listing?.watchId ?? (listing?.referenceVerified ? "variant-" + listing.variantId : item.id) : item.model;
     const group = groups.get(key) ?? { key, title: item.model === "general"
-      ? [listing?.family, listing?.reference].filter(Boolean).join(" · ") : state.models[item.model] ?? item.model, variants: [], items: [] };
+      ? watches.get(key)?.family ?? [listing?.family, listing?.reference].filter(Boolean).join(" · ")
+      : state.models[item.model] ?? item.model, variants: [], items: [] };
     group.items.push(item);
     groups.set(key, group);
+  }
+  for (const watch of state.watches) {
+    if (watch.active && !groups.has(watch.id)) groups.set(watch.id, { key: watch.id, title: watch.family, variants: [], items: [] });
   }
   for (const group of groups.values())
     group.variants = [...new Set(group.items.map(item => state.productNames[item.id]).filter((name): name is string => Boolean(name)))];
@@ -71,25 +78,37 @@ export function groupBranches(group: ProductGroup, stock: BranchOffer[]) {
 
 const NEAREST = 5;
 
-export function ProductCards({ state, groups, online, physical, stock, located, open, showMap }: {
+export function ProductCards({ state, groups, online, physical, stock, allStock, radius, located, open, showMap }: {
   state: Snapshot; groups: ProductGroup[]; online: Set<string>; physical: Set<string>; stock: BranchOffer[]; located: boolean;
-  open: (key: string, tab: DetailTab) => void; showMap: (focus: MapFocus) => void;
+  allStock: BranchOffer[]; radius: string;
+  open: (key: string, tab: DetailTab, allDistances?: boolean) => void; showMap: (focus: MapFocus) => void;
 }) {
   if (!groups.length) return <p className="empty">Sem produtos para estes filtros.</p>;
+  const cards = groups.map(group => {
+    const onlineItems = group.items.filter(item => online.has(item.id));
+    const available = confirmedOffers(state, onlineItems);
+    const branches = groupBranches(group, stock);
+    const reportedBranches = radius ? groupBranches(group, allStock) : branches;
+    const physicalCount = reportedBranches.filter(({ branch }) => branch.status === "AVAILABLE" || branch.status === "LOW").length;
+    return { group, onlineItems, available, branches, total: reportedBranches.length, availabilityCount: available.length + physicalCount };
+  }).sort((a, b) => b.availabilityCount - a.availabilityCount);
   return <div id="products" className="cards">
-    {groups.map(group => {
-      const onlineItems = group.items.filter(item => online.has(item.id));
+    {cards.map(({ group, onlineItems, available, branches, total }) => {
       const physicalItems = group.items.filter(item => physical.has(item.id));
-      const available = confirmedOffers(state, onlineItems);
       const byCurrency = ["EUR", "USD"].map(currency => available.filter(item => state.markets[item.storeId]?.currency === currency))
         .filter(list => list.length);
       const primary = byCurrency[0]?.[0];
       const currency = primary ? state.markets[primary.storeId]?.currency : undefined;
       const deal = primary ? dealLabel(state, primary) : null;
-      const branches = groupBranches(group, stock);
+      const nearby = radius ? branches.length + " até " + radius + " km" : "";
+      const partial = physicalItems.some(item => item.physicalStatus && item.physicalStatus !== "OK");
+      const physicalSummary = [nearby, partial && "Consulta parcial"].filter(Boolean).join(" · ");
       const nearest = branches.slice(0, NEAREST);
       const shops = new Set(onlineItems.map(item => item.storeId)).size;
-      const partial = physicalItems.some(item => item.physicalStatus && item.physicalStatus !== "OK");
+      const watch = state.watches.find(item => item.id === group.key);
+      const alternatives = watch ? watchAlternatives(state, watch.id).length : 0;
+      const searched = watch ? new Set(state.watchSearches.filter(row => row.watchId === watch.id &&
+        (row.state === "FOUND" || row.state === "EMPTY")).map(row => row.storeId)).size : 0;
       const seen = primary ? undefined : onlineItems.filter(item => item.lastPrice !== null).sort((a, b) => (a.lastPrice ?? 0) - (b.lastPrice ?? 0))[0];
       const ids = group.items.map(item => item.id);
       return <article key={group.key} data-product={group.key}
@@ -114,14 +133,15 @@ export function ProductCards({ state, groups, online, physical, stock, located, 
             aria-label={"Stock online: " + available.length + " ofertas em " + shops + " lojas. Ver ofertas"}>
             <span className="pm-indicator__label">Online</span>
             <strong className="pm-indicator__value">{available.length}</strong>
-            <span className="pm-indicator__sub">{available.length === 1 ? "oferta" : "ofertas"} · {shops} {shops === 1 ? "loja" : "lojas"}</span>
+            <span className="pm-indicator__sub">{available.length === 1 ? "oferta" : "ofertas"} · {watch && !(watch.id in state.models)
+              ? `${searched} ${searched === 1 ? "loja consultada" : "lojas consultadas"}` : `${shops} ${shops === 1 ? "loja" : "lojas"}`}</span>
           </button>
           {physicalItems.length > 0 && <button type="button"
-            className={"pm-indicator" + (branches.length ? " pm-indicator--on" : "") + (partial ? " pm-indicator--warn" : "")}
-            onClick={() => open(group.key, "physical")} aria-label={"Stock em loja física: " + branches.length + " lojas. Ver lojas"}>
+            className={"pm-indicator" + (total ? " pm-indicator--on" : "") + (partial ? " pm-indicator--warn" : "")}
+            onClick={() => open(group.key, "physical")} aria-label={"Lojas físicas: " + total + " reportadas" + (nearby ? ", " + nearby : "") + ". Ver lojas"}>
             <span className="pm-indicator__label">Lojas físicas</span>
-            <strong className="pm-indicator__value">{branches.length}</strong>
-            <span className="pm-indicator__sub">{partial ? "Consulta parcial" : branches.length === 1 ? "loja com stock" : "lojas com stock"}</span>
+            <strong className="pm-indicator__value">{total}</strong>
+            <span className="pm-indicator__sub">{physicalSummary || (total === 1 ? "loja reportada" : "lojas reportadas")}</span>
           </button>}
         </div>
         {nearest.length > 0 && <ul className="pm-nearest" aria-label={located ? "Lojas mais próximas" : "Lojas com stock"}>
@@ -134,8 +154,11 @@ export function ProductCards({ state, groups, online, physical, stock, located, 
           </li>)}
         </ul>}
         <div className="pm-product__foot">
-          <Button variant="ghost" size="sm" onClick={() => open(group.key, branches.length > NEAREST || !onlineItems.length ? "physical" : "online")}>
-            {branches.length > NEAREST ? "Ver mais " + (branches.length - NEAREST) + " lojas" : "Ver detalhes"}</Button>
+          {alternatives > 0 && <Button variant="outline" size="sm" onClick={() => open(group.key, "online")}>
+            {alternatives} {alternatives === 1 ? "alternativa" : "alternativas"}</Button>}
+          <Button variant="ghost" size="sm" onClick={() => open(group.key, total > nearest.length || !onlineItems.length && physicalItems.length ? "physical" : "online",
+            total > branches.length)}>
+            {total > nearest.length ? "Ver mais " + (total - nearest.length) + " lojas" : "Ver detalhes"}</Button>
           {branches.some(offer => offer.branch.coordinates) && <Button variant="outline" size="sm"
             onClick={() => showMap({ products: ids })}><Icon name="map" />Mapa</Button>}
         </div>
@@ -176,7 +199,7 @@ export function PhysicalNotice({ state, items }: { state: Snapshot; items: Produ
     <div className="pm-notice__body"><strong className="pm-notice__title">Stock físico incompleto</strong>
       <ul className="pm-notice__list">{incomplete.map(shop => <li key={shop.id}>
         {shop.name}{items.some(item => item.storeId === shop.id && item.physicalStatus === "BLOCKED") && " · Acesso limitado"}
-        {(shop.retryAt ?? 0) > Date.now() && " · Pausa até " + time(shop.retryAt)}
+        {(shop.retryAt ?? 0) > Date.now() && " · Loja pediu nova consulta após " + time(shop.retryAt)}
       </li>)}</ul></div>
   </div>;
 }
@@ -185,7 +208,7 @@ function storeState(state: Snapshot, shop: Store): { status: string; label: stri
   if (state.monitor.busy.includes(shop.id)) return { status: "BUSY", label: "A verificar" };
   if (state.monitor.queued.includes(shop.id)) return { status: "UNKNOWN", label: "Na fila" };
   if (!shop.enabled) return { status: "OUT_OF_STOCK", label: "Desativada" };
-  if (shop.retryAt && shop.retryAt > Date.now()) return { status: "PAUSED", label: "Pausa até " + time(shop.retryAt) };
+  if (shop.retryAt && shop.retryAt > Date.now()) return { status: "PAUSED", label: "Loja pediu nova consulta após " + time(shop.retryAt) };
   return null;
 }
 

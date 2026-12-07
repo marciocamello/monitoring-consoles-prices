@@ -136,11 +136,16 @@ export async function checkPhysical(store: string, online: Result, signal: Abort
   let requested = false;
   if (online.status === "BLOCKED") return { status: "BLOCKED", branches: [], evidence: ["Página do produto bloqueada", ...online.evidence] };
   if (online.status === "ERROR") return { status: "ERROR", branches: [], evidence: ["Página do produto inacessível", ...online.evidence] };
+  if (store === "darty") return online.storePickup ??
+    { status: "UNKNOWN", branches: [], evidence: ["Darty · oferta ou disponibilidade nas lojas por confirmar"] };
+  if (store === "castro") return online.storePickup ??
+    { status: "UNKNOWN", branches: [], evidence: ["Castro Electrónica · disponibilidade nas lojas por confirmar"] };
   const regionPaused = (region?: string) => {
     const at = region && regionalPause?.read(region);
     return typeof at === "number" && at > Date.now() ? at : undefined;
   };
-  if (store === "worten" && browser && !regions.some(region => regionPaused(region.region))) {
+  if (store === "worten" && !offer && online.status !== "LISTING_UNAVAILABLE" && browser &&
+      !regions.some(region => regionPaused(region.region))) {
     const browserSignal = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
     let abortBrowser: () => void = () => {};
     try {
@@ -173,7 +178,7 @@ export async function checkPhysical(store: string, online: Result, signal: Abort
       signal.throwIfAborted();
       const regionalRetryAt = regionPaused(query.region);
       if (regionalRetryAt) {
-        evidence.push(query.name + " · consulta regional em pausa até " + new Date(regionalRetryAt).toISOString());
+        evidence.push(query.name + " · fonte pediu nova consulta após " + new Date(regionalRetryAt).toISOString());
         failed = true;
         continue;
       }

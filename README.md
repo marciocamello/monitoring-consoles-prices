@@ -2,7 +2,15 @@
 
 The monitor now supports a general product catalog, optional Black Friday campaigns and local AI for candidate ranking and evidence-checked extraction rules. See [docs/](docs/README.md) for setup, architecture and roadmap, and [features/](features/README.md) for acceptance criteria.
 
-Open **Catálogo → Pesquisar** to look for products by name, reference or capacity. The dashboard looks up public store pages by default. **Pesquisar no Google** opens a browser tab scoped to retailers supported by the catalog. Paste an official product link into **Adicionar** to validate the offer before tracking it. Some store search pages may only expose results in their own browser session.
+Darty Portugal is monitored for online and immediate in-store PS5 availability, including Alfragide. Store inventory is read from the official product page. A console may be unavailable at a branch even when the retailer offers delivery to that branch.
+
+The monitor also tracks MEO's standalone cash prices, Auchan's verified PS5 Digital listing, and Castro Electrónica's PS5 Slim with disc drive. Castro's immediate shop stock is tracked separately from availability by order. Continente remains in the monitor with three verified PS5 variants.
+
+Open **Catálogo → Pesquisar** to look for products by name, reference or capacity. The dashboard shows candidates from supported public store searches in the same list as known listings. Use **Validar** on a result, or paste an official product URL into **Adicionar**, to verify the offer before tracking it. If one source is unavailable, candidates from other sources remain visible.
+
+Save a product by name or import an optional retailer listing. The monitor searches the name and brand on the enabled retailers' normal schedules, even for products without a URL or EAN. The catalog shows candidates and the latest attempt by retailer. Strong matches can be added automatically. Compare ambiguous variants before linking them manually. Product settings and offer history remain separate. General-search adapters cover Worten, FNAC, Darty, Rádio Popular, Continente, Auchan, GamingReplay, Tek4life and You Get. Other retailers show that search is unavailable and continue checking their known listings. External access restrictions can affect individual queries.
+
+Existing Google Custom Search JSON API users can set `PS5_GOOGLE_SEARCH_KEY` and `PS5_GOOGLE_SEARCH_ENGINE` in `.env`. Configure the search engine for the retailers you want to search, then select **Incluir resultados do Google na lista** in the Catalog. Only a manually submitted search with this option enabled sends its query to Google. The server retains the key locally and accepts only URLs for supported retailers. Check your Google quota before enabling this option. Google has closed the API to new customers and asks existing users to migrate by January 1, 2027. Store searches work without this integration. [Google API availability](https://developers.google.com/custom-search/v1/overview)
 
 Development guidance lives in [AGENTS.md](AGENTS.md). The [project memory](.ai/MEMORY.md), [SDD workflow](.ai/WORKFLOW.md), [Black Friday runbook](.ai/BLACK-FRIDAY.md) and [product-monitor specification](.ai/specs/001-monitor-produtos-ia.md) record the current system and planned work.
 
@@ -50,7 +58,7 @@ Each currency has its own best-price result. US storefront prices use USD, with 
 
 The **Stock em loja física** section lists each reported branch with available stock, low stock or a display unit. It obtains data from the retailers' public product pickup selectors. Worten's lookup covers mainland Portugal, Madeira, and the Azores. Fnac's lookup uses the Fnac-owned offer. A restock alert requires an explicit transition from unavailable to available or low stock at the same branch in complete scans. Display units and incomplete or blocked scans do not trigger physical alerts. Physical availability and online prices are independent, so physical-only alerts omit price.
 
-An access restriction pauses the retailer for at least one hour. Repeated restrictions increase the interval to 24 hours, and a longer retailer-provided `Retry-After` takes precedence. The pause survives restarts and applies to scheduled and manual checks. A completed normal scan resets the backoff. The dashboard shows the pause deadline and the time of the most recent confirmed result.
+An access restriction stops making requests to the affected source during the current scan. The dashboard records the reason and the last confirmed result. Scheduled and manual checks respect an explicit `Retry-After` from the retailer. A stock pickup source or regional deadline applies only to the affected physical checks. Catalog preview can render a successful but incomplete product page with Playwright.
 
 A scan gets at most one extra request per retailer for a transient network or upstream error. Amazon's regional storefronts run sequentially. If Chromium fails to launch, a short local pause prevents repeated launches. A failed browser check keeps the original HTTP observation and records the diagnostic in its evidence.
 

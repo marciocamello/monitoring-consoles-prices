@@ -2,14 +2,14 @@ import { useState, type FormEvent } from "react";
 import { readLocal, request, writeLocal, type Snapshot } from "./data.js";
 import { Button, Input, Switch } from "./ui/form.js";
 
-type PreferenceDraft = { notifications: boolean; windows: boolean; telegram: boolean; thresholds: Record<string, string> };
+type PreferenceDraft = { notifications: boolean; windows: boolean; telegram: boolean };
 type StoreDraft = { enabled: boolean; minutes: string };
 
 export function Settings({ state, connected }: { state: Snapshot; connected: boolean }) {
   const savedPreferences = {
-    ...state.preferences, telegram: state.telegramConfigured && state.preferences.telegram,
-    thresholds: Object.fromEntries(Object.keys(state.models).map(model => [model,
-      state.preferences.thresholds[model] == null ? "" : String(state.preferences.thresholds[model] / 100)])),
+    notifications: state.preferences.notifications,
+    windows: state.preferences.windows,
+    telegram: state.telegramConfigured && state.preferences.telegram,
   };
   const [preferences, setPreferences] = useState(() => readLocal<PreferenceDraft>("preferences", savedPreferences));
   const [edits, setEdits] = useState(() => Object.fromEntries(state.stores.map(shop => [shop.id,
@@ -31,6 +31,21 @@ export function Settings({ state, connected }: { state: Snapshot; connected: boo
     } catch (error) { setMessage(error instanceof Error ? error.message : "Falha na ligação ao modelo local."); }
     finally { setTesting(false); }
   }
+  async function copyExtensionToken() {
+    if (!state.extensionToken) return;
+    try {
+      await navigator.clipboard.writeText(state.extensionToken);
+      setMessage("Token da extensão copiado.");
+    } catch { setMessage("Não foi possível copiar automaticamente. Seleciona o campo manualmente."); }
+  }
+  async function rotateExtensionToken() {
+    setTesting(true);
+    try {
+      await request("/api/extension/token/rotate", state.csrf, {});
+      setMessage("Novo token gerado. Atualiza o token nas definições da extensão.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Falha ao gerar novo token."); }
+    finally { setTesting(false); }
+  }
   function changePreferences(value: PreferenceDraft) { setPreferences(value); writeLocal("preferences", value); }
   function changeStore(id: string, value: StoreDraft) {
     setEdits({ ...edits, [id]: value });
@@ -49,8 +64,7 @@ export function Settings({ state, connected }: { state: Snapshot; connected: boo
       if (JSON.stringify(preferences) !== JSON.stringify(savedPreferences)) {
         changes.push({ label: "Preferências", key: "preferences", action: request("/api/preferences", state.csrf, {
           ...preferences, telegram: state.telegramConfigured ? preferences.telegram : state.preferences.telegram,
-          thresholds: Object.fromEntries(Object.keys(state.models).map(model => [model,
-            preferences.thresholds[model] ? Math.round(Number(preferences.thresholds[model]) * 100) : null])),
+          thresholds: state.preferences.thresholds,
         }) });
       } else writeLocal("preferences", null);
       for (const shop of state.stores) {
@@ -88,15 +102,6 @@ export function Settings({ state, connected }: { state: Snapshot; connected: boo
               onChange={event => changePreferences({ ...preferences, [key]: event.target.checked })} />
           </div>;
         })}
-      </div>
-      <div className="settings-group">
-        <h3>Limites de preço</h3>
-        <small>Alerta quando uma oferta confirmada fica igual ou abaixo do limite. Aplica-se a todas as capacidades do modelo.</small>
-        <div className="form-grid">{Object.entries(state.models).map(([model, title]) => <label key={model} className="pm-field">
-          <span className="pm-field__label">{title}</span>
-          <span className="pm-affix"><input type="number" min="0.01" max="10000" step="0.01" placeholder="Sem limite" value={preferences.thresholds[model] ?? ""}
-            onChange={event => changePreferences({ ...preferences, thresholds: { ...preferences.thresholds, [model]: event.target.value } })} /><span>EUR</span></span>
-        </label>)}</div>
       </div>
       <div className="settings-group">
         <h3>Black Friday</h3>
@@ -137,13 +142,22 @@ export function Settings({ state, connected }: { state: Snapshot; connected: boo
           </li>)}</ul>
         </details>}
       </div>
+      {state.extensionToken && <div className="settings-group">
+        <h3>Extensão do navegador (Chrome / Edge)</h3>
+        <small>Carrega a pasta <code className="mono">dist/extension</code> em <code className="mono">chrome://extensions</code> ou <code className="mono">edge://extensions</code> (Modo de programador) e cola este token na extensão.</small>
+        <div className="map-toolbar nowrap">
+          <Input className="mono" readOnly aria-label="Token local da extensão" value={state.extensionToken} onFocus={event => event.currentTarget.select()} />
+          <Button type="button" variant="outline" onClick={() => void copyExtensionToken()}>Copiar</Button>
+          <Button type="button" variant="outline" disabled={testing || !connected} onClick={() => void rotateExtensionToken()}>Novo token</Button>
+        </div>
+      </div>}
       <div className="settings-group">
         <h3>Lojas e intervalos</h3>
         <div id="store-settings">{state.stores.map(shop => {
           const values = edits[shop.id] ?? { enabled: Boolean(shop.enabled), minutes: String(shop.minutes) };
           return <div key={shop.id} className="pm-setting" data-store={shop.id}>
             <div className="pm-setting__label"><strong>{shop.name}</strong>
-              <small>{shop.retryAt && shop.retryAt > Date.now() ? "Pausa até " + new Date(shop.retryAt).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" })
+              <small>{shop.retryAt && shop.retryAt > Date.now() ? "Loja pediu nova consulta após " + new Date(shop.retryAt).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" })
                 : state.markets[shop.id]?.code === "PT" ? "Portugal" : "Só com entrega para Portugal confirmada"}</small></div>
             <span className="pm-affix affix-sm"><input type="number" min="10" max="1440" required aria-label={"Intervalo de " + shop.name}
               value={values.minutes} onChange={event => changeStore(shop.id, { ...values, minutes: event.target.value })} /><span>min</span></span>
